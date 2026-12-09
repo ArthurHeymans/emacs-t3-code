@@ -144,28 +144,19 @@ Unavailable modes, oversized text and fontification errors yield TEXT."
           (t3-code-markdown--fontify-with mode text)
         (error text)))))
 
-(defvar-keymap t3-code-markdown--url-map
-  "<mouse-1>" #'t3-code-markdown-browse-url
-  "<mouse-2>" #'t3-code-markdown-browse-url)
-
-(defun t3-code-markdown-browse-url (event)
-  "Open the web link at the mouse position in EVENT."
-  (interactive "e")
-  (let* ((position (event-start event))
-         (window (posn-window position))
-         (point (posn-point position)))
-    (when (and (window-live-p window) (integer-or-marker-p point))
-      (with-selected-window window
-        (goto-char point)
-        (when-let* ((url (get-text-property point 't3-code-url)))
-          (browse-url url))))))
+(defun t3-code-markdown--open-url-button (button)
+  "Open the URL stored on BUTTON."
+  (when-let* ((url (button-get button 't3-code-url)))
+    (browse-url url)))
 
 (defun t3-code-markdown--mark-url (start end url)
   "Make START..END a clickable web link to URL in the current buffer."
-  (add-text-properties start end
-                       (list 't3-code-url url
-                             'mouse-face 'highlight 'help-echo url
-                             'follow-link t 'keymap t3-code-markdown--url-map)))
+  (make-text-button start end
+                    't3-code-url url
+                    'mouse-face 'highlight
+                    'help-echo url
+                    'follow-link t
+                    'action #'t3-code-markdown--open-url-button))
 
 (defun t3-code-markdown--url-bounds ()
   "Return URL bounds at point without confusing an earlier URL on the line."

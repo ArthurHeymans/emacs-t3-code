@@ -15,7 +15,7 @@ check-t3code:
 	T3CODE_DIR=$(abspath $(T3CODE_DIR)) $(MAKE) check
 
 compile:
-	$(EMACS) -Q --batch -L . -f batch-byte-compile $(ELFILES)
+	$(EMACS) -Q --batch -L . --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile $(ELFILES)
 
 test:
 	$(EMACS) -Q --batch -L . -L test $(addprefix -L ,$(EXTRA_LOAD_PATH)) \

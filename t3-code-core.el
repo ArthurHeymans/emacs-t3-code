@@ -3,7 +3,6 @@
 ;; Copyright (C) 2026
 
 ;; Author: Arthur Heymans
-;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, processes
 
 ;;; Commentary:
@@ -1073,16 +1072,19 @@ COMMAND gains a fresh :commandId.  CALLBACK receives (RESULT ERROR)."
 (defun t3-code-request-sync (environment operation input &optional timeout)
   "Call OPERATION with INPUT in ENVIRONMENT and wait up to TIMEOUT seconds.
 Return the result, or signal a `user-error' on failure or timeout.  Only for
-short reads such as completion candidates; mutations stay asynchronous."
+short reads such as completion candidates; mutations stay asynchronous.
+Cancels the in-flight request if interrupted by `C-g' or `while-no-input'."
   (let* ((done nil) result failure
          (id (t3-code-request environment operation input
                               (lambda (value error)
                                 (setq result value failure error done t))))
          (deadline (+ (float-time) (or timeout 3))))
-    (while (and (not done) (< (float-time) deadline))
-      (accept-process-output nil 0.02))
+    (unwind-protect
+        (while (and (not done) (< (float-time) deadline))
+          (accept-process-output nil 0.02))
+      (unless done
+        (t3-code-cancel-request environment id)))
     (unless done
-      (t3-code-cancel-request environment id)
       (user-error "T3 %s timed out" operation))
     (when failure
       (user-error "T3 %s failed: %s" operation (or (plist-get failure :message) failure)))

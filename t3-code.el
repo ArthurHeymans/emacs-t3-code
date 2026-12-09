@@ -1,7 +1,9 @@
 ;;; t3-code.el --- Emacs client for T3 Code  -*- lexical-binding: t; -*-
 
+;; Author: Arthur Heymans
+;; URL: https://github.com/ArthurHeymans/emacs-t3-code
 ;; Version: 0.2.0
-;; Package-Requires: ((emacs "29.1") (transient "0.3.0"))
+;; Package-Requires: ((emacs "29.1") (transient "0.4.0"))
 ;; Keywords: tools, processes
 
 ;;; Commentary:
@@ -479,6 +481,21 @@ of a bearer access token."
          (t3-code-bridge-command
           (list "node" (expand-file-name "bridge/fake-t3e.mjs" root))))
     (t3-code-ledger-open-buffer (t3-code--environment "fake://demo"))))
+
+;;;###autoload
+(defvar-keymap t3-code-prefix-map
+  :doc "Prefix keymap for global T3 Code entry points.
+Bind to a prefix key of your choice, e.g.:
+  (keymap-global-set \"C-c t\" t3-code-prefix-map)"
+  "t" #'t3-code
+  "l" #'t3-code-ledger
+  "b" #'t3-code-ledger
+  "n" #'t3-code-new-thread
+  "j" #'t3-code-switch-thread
+  "r" #'t3-code-resume
+  "/" #'t3-code-search-threads
+  "c" #'t3-code-connect-prompt
+  "R" #'t3-code-reconnect-with-token)
 
 (provide 't3-code)
 ;;; t3-code.el ends here

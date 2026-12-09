@@ -137,16 +137,18 @@
       (t3-code-ledger--refresh)
       ;; Header explains the failure.
       (should (string-match-p "Token rejected" (t3-code-ledger--header-line)))
-      ;; Plain g when disconnected never prompts for a token, and explains recovery.
+      ;; Plain g (`revert-buffer') when disconnected never prompts for a token.
       (cl-letf (((symbol-function 'read-passwd)
                  (lambda (&rest _) (ert-fail "Plain g must not prompt"))))
-        (let ((err (should-error (t3-code-ledger-reconnect) :type 'user-error)))
+        (let ((err (should-error (revert-buffer nil t) :type 'user-error)))
           (should (string-match-p "new token" (error-message-string err)))))
       ;; C-u g calls t3-code-reconnect; R forces token prompt.
       (cl-letf (((symbol-function 't3-code-reconnect)
-                 (lambda (env &optional prompt) (push (list env prompt) reconnected))))
-        (t3-code-ledger-reconnect '(4))
-        (t3-code-ledger-reconnect-with-token))
+                 (lambda (env &optional prompt) (push (list env prompt) reconnected)))
+                ((symbol-function 't3-code-store-ensure-shell) #'ignore))
+        (let ((current-prefix-arg '(4)))
+          (revert-buffer nil t))
+        (t3-code-reconnect-with-token))
       (should (equal (nreverse reconnected)
                      (list (list root nil) (list root t)))))))
 

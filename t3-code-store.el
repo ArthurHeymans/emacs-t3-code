@@ -430,15 +430,41 @@ If CALLBACK is given, call it with no arguments after caching."
            ;; Leave the process filter before prompting in the minibuffer.
            (run-at-time 0 nil callback result)))))))
 
+(defun t3-code-store-prefetch-provider-commands (environment instance)
+  "Fetch slash commands and skills for INSTANCE in ENVIRONMENT asynchronously."
+  (when (and environment instance
+             (t3-code-capability-p environment :composerCompletion)
+             (eq (t3-code-environment-state environment) 'ready))
+    (let ((cache (t3-code-store--record-provider-commands (t3-code-store--get environment)))
+          (loading-key (cons :loading instance)))
+      (unless (or (gethash instance cache) (gethash loading-key cache))
+        (puthash loading-key t cache)
+        (t3-code-request environment "provider.commands" (list :instanceId instance)
+                         (lambda (result error)
+                           (remhash loading-key cache)
+                           (unless error
+                             (puthash instance (or result :empty) cache))))))))
+
 (defun t3-code-store-provider-commands (environment instance)
-  "Return cached slash commands and skills of INSTANCE in ENVIRONMENT."
+  "Return cached slash commands and skills of INSTANCE in ENVIRONMENT.
+Fetches synchronously if not yet prefetched, failing quietly on interrupt
+or timeout so completion popups never error."
   (when (and instance (t3-code-capability-p environment :composerCompletion))
-    (let ((cache (t3-code-store--record-provider-commands (t3-code-store--get environment))))
-      (or (gethash instance cache)
-          (puthash instance
-                   (t3-code-request-sync environment "provider.commands"
-                                         (list :instanceId instance))
-                   cache)))))
+    (let* ((cache (t3-code-store--record-provider-commands (t3-code-store--get environment)))
+           (cached (gethash instance cache)))
+      (cond
+       ((eq cached :empty) nil)
+       (cached cached)
+       (t
+        (let ((fetched
+               (ignore-errors
+                 (let ((res (while-no-input
+                              (t3-code-request-sync environment "provider.commands"
+                                                    (list :instanceId instance) 2))))
+                   (unless (eq res t) res)))))
+          (when fetched
+            (puthash instance fetched cache))
+          fetched))))))
 
 ;;;; Event-driven readiness waiters (no polling)
 

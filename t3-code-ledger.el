@@ -12,6 +12,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'text-property-search)
 (require 't3-code-core)
 (require 't3-code-store)
 (require 't3-code-thread)
@@ -374,12 +375,9 @@ When STATUSES is non-nil, match those statuses instead."
 (defun t3-code-ledger--goto-id (id)
   "Move point to the row whose ID equals ID."
   (goto-char (point-min))
-  (let (found)
-    (while (and (not found) (< (point) (point-max)))
-      (when (equal (get-text-property (point) 'tabulated-list-id) id)
-        (setq found t))
-      (unless found (forward-line 1)))
-    found))
+  (when-let* ((match (text-property-search-forward 'tabulated-list-id id #'equal)))
+    (goto-char (prop-match-beginning match))
+    t))
 
 (defun t3-code-ledger--refresh ()
   "Refresh the ledger while preserving row, column, and window starts."
@@ -421,7 +419,8 @@ When STATUSES is non-nil, match those statuses instead."
               (propertize (t3-code-environment-display-name root)
                           'face 't3-code-ledger-project-face)
               "  [" (propertize (symbol-name state) 'face state-face) "]"
-              "  · RET open · TAB fold · R token · I details · C-h m keys"
+              (substitute-command-keys
+               "  · \\<t3-code-ledger-mode-map>\\[t3-code-ledger-open] open · \\[t3-code-ledger-toggle] fold · \\[t3-code-reconnect-with-token] token · \\[t3-code-ledger-describe-thread] details · \\[describe-mode] keys")
               (when (and (eq state 'ready)
                          (not (t3-code-capability-p root :environments)))
                 (propertize " · Shared remotes unavailable (local admin connection required)"
@@ -487,6 +486,7 @@ When STATUSES is non-nil, match those statuses instead."
 
 (defun t3-code-ledger-open ()
   "Open the thread or toggle the section at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (let* ((id (tabulated-list-get-id))
          (domain-id (cdr-safe id)))
@@ -504,24 +504,28 @@ When STATUSES is non-nil, match those statuses instead."
 
 (defun t3-code-ledger-toggle ()
   "Collapse or expand the section or agent group at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (unless (t3-code-ledger--toggle-row (tabulated-list-get-id))
     (user-error "No collapsible T3 menu at point")))
 
 (defun t3-code-ledger-toggle-working ()
   "Toggle the Working section of the environment at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (t3-code-ledger--toggle-section
    (t3-code-environment-id (t3-code-ledger-environment-at-point)) :working))
 
 (defun t3-code-ledger-toggle-settled ()
   "Toggle the Settled section of the environment at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (t3-code-ledger--toggle-section
    (t3-code-environment-id (t3-code-ledger-environment-at-point)) :settled))
 
 (defun t3-code-ledger-toggle-snoozed ()
   "Toggle the Snoozed section of the environment at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (t3-code-ledger--toggle-section
    (t3-code-environment-id (t3-code-ledger-environment-at-point)) :snoozed))
@@ -538,6 +542,7 @@ When STATUSES is non-nil, match those statuses instead."
 
 (defun t3-code-ledger-pin ()
   "Pin or unpin the thread at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (pcase-let ((`(,_env . ,thread) (t3-code-ledger--thread-at-point)))
     (if (eq (plist-get thread :pinned) t)
@@ -546,11 +551,13 @@ When STATUSES is non-nil, match those statuses instead."
 
 (defun t3-code-ledger-archive ()
   "Archive the thread at point."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (t3-code-ledger--dispatch "thread.archive" "T3 thread archived"))
 
 (defun t3-code-ledger-describe-thread ()
   "Show all metadata for the row at point, including hidden columns."
+  (declare (modes t3-code-ledger-mode))
   (interactive)
   (let ((columns (cadr (assoc (tabulated-list-get-id) tabulated-list-entries))))
     (unless columns (user-error "Choose a thread first"))
@@ -564,6 +571,7 @@ When STATUSES is non-nil, match those statuses instead."
 
 (defun t3-code-ledger-new-thread (&optional arg)
   "Start a thread in the row's environment and project; ARG picks settings."
+  (declare (modes t3-code-ledger-mode))
   (interactive "P")
   (let* ((env (t3-code-ledger-environment-at-point))
          (domain-id (cdr-safe (tabulated-list-get-id)))
@@ -575,13 +583,13 @@ When STATUSES is non-nil, match those statuses instead."
               default-directory)))
     (t3-code-new-thread arg (unless arg (car entry)) env)))
 
-(defun t3-code-ledger-reconnect (&optional restart)
+(defun t3-code-ledger--revert (&optional _ignore-auto _noconfirm)
   "Refresh all ready connections in this ledger.
-With prefix argument RESTART (`C-u g'), restart the root bridge (prompting
-for a new token if authentication failed, or always with `C-u C-u g').
-Plain refresh never prompts for a token."
-  (interactive "P")
-  (let ((root t3-code-ledger--root))
+With prefix argument (`\\[universal-argument] \\[revert-buffer]'), restart the
+root bridge (prompting for a new token if authentication failed, or always
+with double prefix).  Plain refresh never prompts for a token."
+  (let ((root t3-code-ledger--root)
+        (restart current-prefix-arg))
     (cond
      (restart
       (t3-code-reconnect root (equal restart '(16))))
@@ -591,16 +599,6 @@ Plain refresh never prompts for a token."
       (user-error "T3 authentication failed; press R or C-u g to reconnect with a new token"))
      (t
       (user-error "T3 bridge is not ready; use C-u g to reconnect (or R for a new token)")))))
-
-(defun t3-code-ledger-reconnect-with-token ()
-  "Prompt for a fresh bearer token and reconnect this ledger's root bridge."
-  (interactive)
-  (t3-code-reconnect t3-code-ledger--root t))
-
-(defun t3-code-ledger-quit ()
-  "Kill the ledger buffer."
-  (interactive)
-  (kill-buffer (current-buffer)))
 
 ;;;; Live updates
 
@@ -625,11 +623,13 @@ Plain refresh never prompts for a token."
 
 (defvar-keymap t3-code-ledger-mode-map
   :parent tabulated-list-mode-map
+  "S" nil
+  "{" nil
+  "}" nil
   "RET" #'t3-code-ledger-open
   "TAB" #'t3-code-ledger-toggle
   "<tab>" #'t3-code-ledger-toggle
-  "g" #'t3-code-ledger-reconnect
-  "R" #'t3-code-ledger-reconnect-with-token
+  "R" 't3-code-reconnect-with-token
   "w" #'t3-code-ledger-toggle-working
   "s" #'t3-code-ledger-toggle-settled
   "z" #'t3-code-ledger-toggle-snoozed
@@ -642,13 +642,14 @@ Plain refresh never prompts for a token."
   "r" 't3-code-resume
   "C-c C-n" #'t3-code-ledger-new-thread
   "C-c C-j" 't3-code-switch-thread
-  "C-c C-r" 't3-code-resume
-  "q" #'t3-code-ledger-quit)
+  "C-c C-r" 't3-code-resume)
 
 (define-derived-mode t3-code-ledger-mode tabulated-list-mode "T3-Ledger"
   "Major mode for the read-only T3 thread ledger.
 \\{t3-code-ledger-mode-map}"
+  :interactive nil
   (setq t3-code-ledger--folds (make-hash-table :test #'equal))
+  (setq-local revert-buffer-function #'t3-code-ledger--revert)
   (t3-code-ledger--configure-columns)
   (setq header-line-format '(:eval (t3-code-ledger--header-line)))
   (setq-local tabulated-list-printer #'t3-code-ledger--print-entry)

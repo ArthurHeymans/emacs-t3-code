@@ -104,6 +104,30 @@ A prefix argument inverts this for one visit."
   :type 'integer
   :group 't3-code)
 
+(declare-function majutsu-log "majutsu" (&optional directory))
+(declare-function magit-status "magit" (&optional directory cache))
+
+(defun t3-code-default-status-function (directory)
+  "Open a version-control status view for DIRECTORY.
+Prefers `majutsu-log' for Jujutsu repositories, `magit-status' for Git
+repositories, and `vc-dir' otherwise."
+  (cond
+   ((and (locate-dominating-file directory ".jj") (fboundp 'majutsu-log))
+    (majutsu-log directory))
+   ((and (locate-dominating-file directory ".git") (fboundp 'magit-status))
+    (magit-status directory))
+   (t (vc-dir directory))))
+
+(defcustom t3-code-status-function #'t3-code-default-status-function
+  "Function called with a worktree directory to open a VC status view."
+  :type 'function
+  :group 't3-code)
+
+(defvar t3-code-prompt-history nil
+  "Global history of sent T3 prompts, newest first.
+Add `t3-code-prompt-history' to `savehist-additional-variables' to persist
+it across Emacs sessions.")
+
 (defvar t3-code-activity-phase-functions nil
   "Abnormal hook run when a thread's activity phase changes.
 Each function receives (CHAT-BUFFER INPUT-BUFFER OLD-PHASE NEW-PHASE), where
@@ -115,7 +139,6 @@ INPUT-BUFFER may be nil.  Handlers should be idempotent.")
 (defvar-local t3-code-compose--dispatch-mode nil)
 (defvar-local t3-code-compose--origin-buffer nil)
 (defvar-local t3-code-compose--sending nil)
-(defvar-local t3-code-compose--history nil)
 (defvar-local t3-code-compose--history-index nil)
 (defvar-local t3-code-compose--history-draft nil)
 (defvar-local t3-code-compose--launch nil
@@ -381,9 +404,8 @@ ERROR-CALLBACK receives failures without discarding caller state."
   "Record sent TEXT, clearing the draft unless it changed since TICK."
   (setq t3-code-compose--sending nil
         t3-code-compose--dispatch-mode nil
-        t3-code-compose--history-index nil
-        t3-code-compose--history
-        (seq-take (cons text (delete text t3-code-compose--history)) 100))
+        t3-code-compose--history-index nil)
+  (add-to-history 't3-code-prompt-history text)
   ;; A revision check is intentionally conservative: edits and undo during
   ;; the request must never be erased by its reply.
   (if (= tick (buffer-chars-modified-tick))
@@ -420,24 +442,19 @@ ENVIRONMENT hosts the new thread; TICK is the draft revision that was sent."
       (with-current-buffer composer (setq t3-code-compose--sending nil)))
     (if error
         (message "T3 new thread failed: %s" (or (plist-get error :message) error))
-      (let ((history (and (buffer-live-p composer)
-                          (with-current-buffer composer
-                            (t3-code-compose--sent text tick)
-                            t3-code-compose--history))))
-        ;; Open the thread from the launch input's window, so the new chat
-        ;; and input take over the windows of the chat/input pair.
-        (when-let* ((window (and (buffer-live-p composer) (get-buffer-window composer))))
-          (select-window window))
-        (let ((chat (t3-code-thread-open environment
-                                         (list :id (plist-get result :threadId)
-                                               :title (t3-code-thread--preview text 60)))))
-          (with-current-buffer chat
-            (when (buffer-live-p t3-code-thread--composer)
-              (with-current-buffer t3-code-thread--composer
-                (setq t3-code-compose--history history)))))
-        ;; The draft became the first message; drop it unless edited since.
-        (when (and (buffer-live-p composer) (= 0 (buffer-size composer)))
-          (kill-buffer composer))))))
+      (when (buffer-live-p composer)
+        (with-current-buffer composer
+          (t3-code-compose--sent text tick)))
+      ;; Open the thread from the launch input's window, so the new chat
+      ;; and input take over the windows of the chat/input pair.
+      (when-let* ((window (and (buffer-live-p composer) (get-buffer-window composer))))
+        (select-window window))
+      (t3-code-thread-open environment
+                           (list :id (plist-get result :threadId)
+                                 :title (t3-code-thread--preview text 60)))
+      ;; The draft became the first message; drop it unless edited since.
+      (when (and (buffer-live-p composer) (= 0 (buffer-size composer)))
+        (kill-buffer composer)))))
 
 (defun t3-code-thread--wire-selection (selection)
   "Return model SELECTION ready for JSON, with its options as an array."
@@ -449,6 +466,7 @@ ENVIRONMENT hosts the new thread; TICK is the draft revision that was sent."
 (defun t3-code-compose-send (&optional mode)
   "Send the draft using MODE, or queue it while the thread is busy.
 Keep the input buffer and preserve edits made while acceptance is pending."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (when t3-code-compose--sending (user-error "A send is already pending"))
   (let* ((composer (current-buffer))
@@ -487,149 +505,62 @@ Keep the input buffer and preserve edits made while acceptance is pending."
 
 (defun t3-code-compose-steer ()
   "Send the current draft as a steering message."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (t3-code-compose-send "steer"))
 
 (defun t3-code-compose-queue ()
   "Send the current draft as queued follow-up work."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (t3-code-compose-send "queue"))
 
 (defun t3-code-compose-history-previous (&optional next)
   "Recall an older prompt, or a newer one when NEXT is non-nil."
+  (declare (modes t3-code-compose-mode))
   (interactive)
-  (unless t3-code-compose--history (user-error "No sent prompt history"))
+  (unless t3-code-prompt-history (user-error "No sent prompt history"))
   (unless t3-code-compose--history-index
     (setq t3-code-compose--history-draft (buffer-string)))
   (let ((index (+ (or t3-code-compose--history-index -1) (if next -1 1))))
-    (when (>= index (length t3-code-compose--history)) (user-error "Oldest prompt"))
+    (when (>= index (length t3-code-prompt-history)) (user-error "Oldest prompt"))
     (setq t3-code-compose--history-index (and (>= index 0) index))
     (erase-buffer)
     (insert (if t3-code-compose--history-index
-                (nth index t3-code-compose--history)
+                (nth index t3-code-prompt-history)
               (or t3-code-compose--history-draft "")))))
 
 (defun t3-code-compose-history-next ()
   "Recall a newer prompt or restore the draft."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (t3-code-compose-history-previous t))
 
 (defun t3-code-compose-history-search ()
   "Replace the draft with a sent prompt chosen with completion."
+  (declare (modes t3-code-compose-mode))
   (interactive)
-  (unless t3-code-compose--history (user-error "No sent prompt history"))
-  (let ((prompt (completing-read "Prompt history: " t3-code-compose--history nil t)))
+  (unless t3-code-prompt-history (user-error "No sent prompt history"))
+  ;; Do not pass `t3-code-prompt-history' as HIST so savehist stays opt-in.
+  (let ((prompt (completing-read "Prompt history: " t3-code-prompt-history nil t)))
     (setq t3-code-compose--history-index nil
           t3-code-compose--history-draft (buffer-string))
     (erase-buffer)
     (insert prompt)))
 
-(defun t3-code-compose-cancel ()
-  "Hide the input window without sending or discarding the draft."
-  (interactive)
-  (quit-window))
-
 (defmacro t3-code-compose--in-chat (&rest body)
-  "Evaluate BODY in this input's chat buffer."
+  "Evaluate BODY in the chat buffer, whether called from chat or input."
   (declare (indent 0) (debug t))
-  `(let ((chat (t3-code-compose--chat-buffer)))
-     (unless chat (user-error "This input is not attached to an open thread"))
-     (with-current-buffer chat ,@body)))
-
-(defun t3-code-compose-abort ()
-  "Interrupt the thread's current response."
-  (interactive)
-  (t3-code-compose--in-chat (t3-code-thread-interrupt)))
+  `(if (derived-mode-p 't3-code-thread-mode)
+       (progn ,@body)
+     (let ((chat (t3-code-compose--chat-buffer)))
+       (unless chat (user-error "This input is not attached to an open thread"))
+       (with-current-buffer chat ,@body))))
 
 (defun t3-code-compose--apply-launch (key value)
   "Update KEY to VALUE in `t3-code-compose--launch' and refresh headers."
   (setq t3-code-compose--launch (plist-put t3-code-compose--launch key value))
   (force-mode-line-update))
-
-(defun t3-code-compose-select-model ()
-  "Select the next model without losing the current message draft."
-  (interactive)
-  (if (not t3-code-compose--launch)
-      (t3-code-compose--in-chat (t3-code-thread-select-model))
-    (let ((buffer (current-buffer)))
-      (t3-code-store-with-model-catalog
-       t3-code-compose--environment
-       (lambda (catalog)
-         (when (buffer-live-p buffer)
-           (with-current-buffer buffer
-             (t3-code-compose--apply-launch
-              :modelSelection
-              (t3-code-thread-read-model-selection
-               catalog (plist-get t3-code-compose--launch :modelSelection))))))))))
-
-(defun t3-code-compose--change-effort (pick)
-  "Change reasoning effort for this input using PICK to choose a level."
-  (if (not t3-code-compose--launch)
-      (t3-code-compose--in-chat (t3-code-thread--change-effort pick))
-    (let ((buffer (current-buffer)))
-      (t3-code-store-with-model-catalog
-       t3-code-compose--environment
-       (lambda (catalog)
-         (when (buffer-live-p buffer)
-           (with-current-buffer buffer
-             (t3-code-compose--apply-launch
-              :modelSelection
-              (t3-code-thread--with-effort
-               catalog (plist-get t3-code-compose--launch :modelSelection) pick)))))))))
-
-(defun t3-code-compose-cycle-effort ()
-  "Cycle the reasoning effort of the next turn, or of the thread to create."
-  (interactive)
-  (t3-code-compose--change-effort #'t3-code-thread--next-effort))
-
-(defun t3-code-compose-select-effort ()
-  "Choose reasoning effort for the next turn, or for the thread to create."
-  (interactive)
-  (t3-code-compose--change-effort #'t3-code-thread--read-effort))
-
-(defun t3-code-compose-set-runtime-mode ()
-  "Choose the runtime mode for this input's thread."
-  (interactive)
-  (if (not t3-code-compose--launch)
-      (t3-code-compose--in-chat (t3-code-thread-set-runtime-mode))
-    (t3-code-compose--apply-launch
-     :runtimeMode
-     (completing-read
-      "Runtime mode: "
-      '("full-access" "auto" "auto-accept-edits" "approval-required")
-      nil t nil nil (plist-get t3-code-compose--launch :runtimeMode)))))
-
-(defun t3-code-compose-set-interaction-mode ()
-  "Choose default or plan mode for this input's thread."
-  (interactive)
-  (if (not t3-code-compose--launch)
-      (t3-code-compose--in-chat (t3-code-thread-set-interaction-mode))
-    (t3-code-compose--apply-launch
-     :interactionMode
-     (completing-read
-      "Interaction mode: " '("default" "plan") nil t nil nil
-      (plist-get t3-code-compose--launch :interactionMode)))))
-
-(defun t3-code-compose-manage-queue ()
-  "Manage this thread's queued messages, as in pi."
-  (interactive)
-  (t3-code-compose--in-chat (t3-code-thread-manage-queue)))
-
-(defun t3-code-compose-actions ()
-  "Open the menu for this input's existing or new thread.
-For an existing thread, select the chat window before opening its menu."
-  (interactive)
-  (if t3-code-compose--launch
-      (call-interactively #'t3-code-compose-launch-actions)
-    (let ((chat (t3-code-compose--chat-buffer)))
-      (unless chat (user-error "This input is not attached to an open thread"))
-      (select-window (or (get-buffer-window chat) (display-buffer chat)))
-      (call-interactively #'t3-code-thread-actions))))
-
-(defun t3-code-compose-copy-last ()
-  "Copy the last assistant message of this thread."
-  (interactive)
-  (t3-code-compose--in-chat (t3-code-thread-copy-last-message)))
 
 (defun t3-code-compose--chat-window ()
   "Return a window showing this input's chat buffer."
@@ -638,6 +569,7 @@ For an existing thread, select the chat window before opening its menu."
 
 (defun t3-code-compose-scroll-chat-up ()
   "Scroll the linked chat window forward."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (if-let* ((window (t3-code-compose--chat-window)))
       (with-selected-window window
@@ -646,6 +578,7 @@ For an existing thread, select the chat window before opening its menu."
 
 (defun t3-code-compose-scroll-chat-down ()
   "Scroll the linked chat window backward."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (if-let* ((window (t3-code-compose--chat-window)))
       (with-selected-window window
@@ -683,12 +616,16 @@ For an existing thread, select the chat window before opening its menu."
     (concat "  " (propertize description 'face 'completions-annotations))))
 
 (defun t3-code-compose--file-entries (environment directory query)
-  "Search project entries below DIRECTORY in ENVIRONMENT for QUERY."
+  "Search project entries below DIRECTORY in ENVIRONMENT for QUERY.
+Fails quietly on interrupt or timeout so completion popups never error."
   (when (and directory (t3-code-capability-p environment :composerCompletion))
-    (mapcar (lambda (entry) (plist-get entry :path))
-            (plist-get (t3-code-request-sync environment "project.searchEntries"
-                                             (list :cwd directory :query query :limit 50))
-                       :entries))))
+    (ignore-errors
+      (let ((res (while-no-input
+                   (t3-code-request-sync environment "project.searchEntries"
+                                         (list :cwd directory :query query :limit 50) 2))))
+        (unless (eq res t)
+          (mapcar (lambda (entry) (plist-get entry :path))
+                  (plist-get res :entries)))))))
 
 (defun t3-code-compose--path-completions (path)
   "Return candidates for PATH relative to the input's worktree.
@@ -750,15 +687,10 @@ Reserve a leading slash at buffer start for provider commands."
 
 (defun t3-code-compose--file-table (context)
   "Return the @file completion table searching CONTEXT's project on the server."
-  (let* ((cache nil)
-         (dynamic
-          (completion-table-dynamic
-           (lambda (query)
-             ;; The server matches anywhere in the path, so complete by substring.
-             (unless (equal (car cache) query)
-               (setq cache (cons query (t3-code-compose--file-entries
-                                        (nth 0 context) (nth 2 context) query))))
-             (cdr cache)))))
+  (let ((dynamic
+         (completion-table-with-cache
+          (lambda (query)
+            (t3-code-compose--file-entries (nth 0 context) (nth 2 context) query)))))
     (lambda (string predicate action)
       (if (eq action 'metadata)
           '(metadata (category . t3-code-file))
@@ -768,6 +700,7 @@ Reserve a leading slash at buffer start for provider commands."
 
 (defun t3-code-compose-complete ()
   "Complete a command, skill, file or path at point, or indent."
+  (declare (modes t3-code-compose-mode))
   (interactive)
   (let ((completion-show-help nil))
     (unless (completion-at-point)
@@ -811,32 +744,14 @@ is replaced by the chosen path."
         (goto-char start)
         (insert choice)))))
 
-(defun t3-code-compose--enable-corfu ()
-  "Enable Corfu in this input buffer although its name hides it.
-`global-corfu-mode' never enables `corfu-mode' in a buffer whose name starts
-with a space, which is how this input travels hidden with its chat, yet the
-input is displayed in its own window and completes like any other buffer.
-Honor `global-corfu-modes', so modes excluded there stay excluded.  Corfu is
-an optional package: nothing happens when it is absent or disabled."
-  (when (and (and (boundp 'global-corfu-mode) (symbol-value 'global-corfu-mode))
-             (fboundp 'corfu-mode)
-             (or (not (fboundp 'easy-mmode--globalized-predicate-p))
-                 (not (boundp 'global-corfu-modes))
-                 (easy-mmode--globalized-predicate-p
-                  (symbol-value 'global-corfu-modes))))
-    (corfu-mode 1)))
-
-;; `easy-mmode' is preloaded, but the byte compiler does not know this helper.
-(declare-function easy-mmode--globalized-predicate-p "easy-mmode" (modes))
-
 ;;;; Input header
 
 (defvar-keymap t3-code-compose--model-map
-  "<header-line> <mouse-1>" #'t3-code-compose-select-model)
+  "<header-line> <mouse-1>" #'t3-code-thread-select-model)
 
 (defvar-keymap t3-code-compose--effort-map
-  "<header-line> <mouse-1>" #'t3-code-compose-cycle-effort
-  "<header-line> <mouse-2>" #'t3-code-compose-cycle-effort)
+  "<header-line> <mouse-1>" #'t3-code-thread-cycle-effort
+  "<header-line> <mouse-2>" #'t3-code-thread-cycle-effort)
 
 (defun t3-code-compose--model-segment (selection fallback)
   "Return SELECTION's clickable model and reasoning effort, as in pi.
@@ -873,7 +788,9 @@ FALLBACK names the model when SELECTION is nil."
                  (t3-code-compose--model-segment (plist-get launch :modelSelection) "model")
                  (plist-get launch :runtimeMode)
                  (when (equal (plist-get launch :interactionMode) "plan") "plan")
-                 (if t3-code-compose--sending "starting…" "C-c C-c start")))
+                 (if t3-code-compose--sending "starting…"
+                   (substitute-command-keys
+                    "\\<t3-code-compose-mode-map>\\[t3-code-compose-send] start"))))
      " · ")))
 
 (defun t3-code-compose--header-line ()
@@ -900,7 +817,9 @@ FALLBACK names the model when SELECTION is nil."
                     (when (> queued 0) (format "%d queued" queued))
                     (if sending "sending…"
                       (propertize
-                       (format "C-c C-c %s"
+                       (format "%s %s"
+                               (substitute-command-keys
+                                "\\<t3-code-compose-mode-map>\\[t3-code-compose-send]")
                                (or preselected (if (t3-code-thread--busy-p) "queue" "send")))
                        'face (if preselected 'warning 'shadow)))))
              " · ")))))))
@@ -913,12 +832,12 @@ FALLBACK names the model when SELECTION is nil."
   "<tab>" #'t3-code-compose-complete
   "C-c C-c" #'t3-code-compose-send
   "C-c C-s" #'t3-code-compose-steer
-  "C-c C-q" #'t3-code-compose-manage-queue
-  "C-c C-k" #'t3-code-compose-abort
-  "C-c C-p" #'t3-code-compose-actions
-  "C-c C-m" #'t3-code-compose-select-model
-  "C-c C-t" #'t3-code-compose-cycle-effort
-  "C-c C-y" #'t3-code-compose-copy-last
+  "C-c C-q" #'t3-code-thread-manage-queue
+  "C-c C-k" #'t3-code-thread-interrupt
+  "C-c C-p" #'t3-code-thread-menu
+  "C-c C-m" #'t3-code-thread-select-model
+  "C-c C-t" #'t3-code-thread-cycle-effort
+  "C-c C-y" #'t3-code-thread-copy-last-message
   "C-c C-n" 't3-code-new-thread
   "C-c C-r" 't3-code-resume
   "C-c C-b" 't3-code-ledger
@@ -927,33 +846,28 @@ FALLBACK names the model when SELECTION is nil."
   "M-n" #'t3-code-compose-history-next
   "C-<up>" #'t3-code-compose-history-previous
   "C-<down>" #'t3-code-compose-history-next
-  "C-r" #'t3-code-compose-history-search
+  "M-r" #'t3-code-compose-history-search
   "M-<next>" #'t3-code-compose-scroll-chat-up
   "M-<prior>" #'t3-code-compose-scroll-chat-down)
 
 (define-derived-mode t3-code-compose-mode text-mode "T3-Input"
   "Major mode for composing a T3 thread message.
 \\{t3-code-compose-mode-map}"
+  :interactive nil
   (setq header-line-format
         '(:eval (t3-code-thread--escape-header (t3-code-compose--header-line))))
   ;; As in pi, offer only our completions, not dictionary words from text-mode.
   (setq-local completion-at-point-functions
               (list #'t3-code-compose-completion-at-point))
-  ;; pi opens file references as soon as @ is typed and completes paths in a
-  ;; popup; Corfu needs asking because the input hides behind a leading space.
   (add-hook 'post-self-insert-hook #'t3-code-compose--maybe-complete-at nil t)
-  (t3-code-compose--enable-corfu)
   (add-hook 'after-change-functions #'t3-code-compose--refit nil t)
   (add-hook 'window-size-change-functions #'t3-code-compose--window-change nil t)
-  ;; Input buffers are hidden by a leading space, which disables undo.
-  (buffer-enable-undo)
   (visual-line-mode 1)
   (t3-code-compose--update-hint))
 
 (defun t3-code-compose--find (environment thread-id)
   "Return the live input buffer of THREAD-ID in ENVIRONMENT, or nil."
   (seq-find (lambda (buffer)
-              ;; Avoid switching into every buffer just to test its mode.
               (and (eq (buffer-local-value 'major-mode buffer) 't3-code-compose-mode)
                    (eq (buffer-local-value 't3-code-compose--environment buffer) environment)
                    (equal (buffer-local-value 't3-code-compose--thread-id buffer) thread-id)))
@@ -979,8 +893,10 @@ FALLBACK names the model when SELECTION is nil."
   (move-overlay t3-code-compose--hint (point-min) (point-min))
   (overlay-put t3-code-compose--hint 'after-string
                (when (= (point-min) (point-max))
-                 (let ((hint (propertize "Write a message…   C-c C-p actions · TAB complete"
-                                         'face 'shadow)))
+                 (let ((hint (propertize
+                              (substitute-command-keys
+                               "Write a message…   \\<t3-code-compose-mode-map>\\[t3-code-thread-menu] actions · \\[t3-code-compose-complete] complete")
+                              'face 'shadow)))
                    ;; Keep the cursor at the start, not after the placeholder.
                    (put-text-property 0 1 'cursor t hint)
                    hint))))
@@ -996,10 +912,15 @@ FALLBACK names the model when SELECTION is nil."
   (when (and (window-live-p window) (window-parent window))
     (t3-code-compose--fit-window window)))
 
-(defun t3-code-compose--prefetch-catalog (environment)
-  "Fetch ENVIRONMENT's model catalog in the background so headers show defaults."
-  (t3-code-store-prefetch-model-catalog
-   environment (lambda () (force-mode-line-update t))))
+(defun t3-code-compose--prefetch (buffer)
+  "Prefetch model catalog and provider commands for input BUFFER."
+  (with-current-buffer buffer
+    (when-let* ((environment t3-code-compose--environment))
+      (t3-code-store-prefetch-model-catalog
+       environment (lambda () (force-mode-line-update t)))
+      (when-let* ((context (t3-code-compose--context))
+                  (instance (nth 1 context)))
+        (t3-code-store-prefetch-provider-commands environment instance)))))
 
 (defun t3-code-compose--input-window-p (window)
   "Whether WINDOW shows a T3 input buffer."
@@ -1007,32 +928,31 @@ FALLBACK names the model when SELECTION is nil."
        (with-current-buffer (window-buffer window) (derived-mode-p 't3-code-compose-mode))))
 
 (defun t3-code-compose--display (buffer)
-  "Display input BUFFER below the selected chat window and select it.
-An input window already there, or selected, is reused rather than split."
+  "Display input BUFFER below its chat window and select it."
   (when-let* ((origin (buffer-local-value 't3-code-compose--origin-buffer buffer))
               (chat-window (get-buffer-window origin)))
     (select-window chat-window))
+  (t3-code-compose--prefetch buffer)
   (let ((window (or (get-buffer-window buffer)
                     (and (t3-code-compose--input-window-p (selected-window))
                          (selected-window))
                     (and (t3-code-compose--input-window-p (window-in-direction 'below))
                          (window-in-direction 'below)))))
-    (t3-code-compose--prefetch-catalog
-     (buffer-local-value 't3-code-compose--environment buffer))
     (if window
         (progn (set-window-buffer window buffer)
                (select-window window)
-               (t3-code-compose--fit-window window))
+               (t3-code-compose--fit-window window)
+               (set-window-dedicated-p window 't3-code))
       (pop-to-buffer buffer
                      '((display-buffer-reuse-window display-buffer-below-selected)
-                       (window-height . t3-code-compose--fit-window))))
-    ;; Like pi, protect the draft from Help, file visits and compilation.
-    ;; Soft dedication still allows explicit buffer switching by the user.
-    (set-window-dedicated-p (selected-window) 'side)
+                       (window-height . t3-code-compose--fit-window)
+                       (dedicated . t3-code)
+                       (preserve-size . (nil . t)))))
     (with-current-buffer buffer (t3-code-compose--update-hint))))
 
 (defun t3-code-thread-compose (&optional dispatch-mode)
   "Focus this thread's input, preselecting DISPATCH-MODE for the next send."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let* ((origin (current-buffer))
          (buffer (if (buffer-live-p t3-code-thread--composer)
@@ -1040,7 +960,7 @@ An input window already there, or selected, is reused rather than split."
                    ;; An input outlives its chat with the draft; adopt it again.
                    (or (t3-code-compose--find t3-code-thread--environment
                                               t3-code-thread--thread-id)
-                       (generate-new-buffer " *t3-input*")))))
+                       (generate-new-buffer "*t3 input*")))))
     (setq t3-code-thread--composer buffer)
     (with-current-buffer buffer
       (unless (derived-mode-p 't3-code-compose-mode) (t3-code-compose-mode))
@@ -1057,35 +977,34 @@ An input window already there, or selected, is reused rather than split."
     (t3-code-compose--display buffer)
     buffer))
 
-(defun t3-code-thread-compose-auto ()
-  "Focus the input; sending queues while the thread is busy."
-  (interactive)
-  (t3-code-thread-compose))
-
 (defun t3-code-thread-compose-end ()
   "Focus the input with point at the end of the draft."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (with-current-buffer (t3-code-thread-compose) (goto-char (point-max))))
 
 (defun t3-code-thread-compose-queue ()
   "Compose a message queued after active work."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-compose "queue"))
 
 (defun t3-code-thread-compose-steer ()
   "Compose a message that steers active work."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-compose "steer"))
 
 (defun t3-code-thread-compose-restart ()
   "Compose a message that interrupts and restarts active work."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-compose "restart"))
 
 (defun t3-code-compose-open-launch (environment launch)
   "Open an input that creates a thread in ENVIRONMENT from LAUNCH parameters."
   (let ((buffer (get-buffer-create
-                 (format " *t3-input new %s: %s*" (plist-get launch :projectName)
+                 (format "*t3 new %s: %s*" (plist-get launch :projectName)
                          (t3-code-environment-id environment)))))
     (with-current-buffer buffer
       (unless (derived-mode-p 't3-code-compose-mode) (t3-code-compose-mode))
@@ -1104,12 +1023,14 @@ An input window already there, or selected, is reused rather than split."
 
 (defun t3-code-thread-interrupt ()
   "Interrupt the current active run."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
-  (t3-code-thread--request
-   "thread.interrupt"
-   (list :threadId t3-code-thread--thread-id
-         :commandId (t3-code-thread--id "interrupt"))
-   "T3 interrupt requested"))
+  (t3-code-compose--in-chat
+    (t3-code-thread--request
+     "thread.interrupt"
+     (list :threadId t3-code-thread--thread-id
+           :commandId (t3-code-thread--id "interrupt"))
+     "T3 interrupt requested")))
 
 (defun t3-code-thread--item-by-id (id)
   "Return normalized timeline item ID."
@@ -1147,21 +1068,25 @@ An input window already there, or selected, is reused rather than split."
 
 (defun t3-code-thread-approve ()
   "Approve the current request once."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-respond-approval "accept"))
 
 (defun t3-code-thread-approve-session ()
   "Approve the current request for this provider session."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-respond-approval "acceptForSession"))
 
 (defun t3-code-thread-decline ()
   "Decline the current approval request."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-respond-approval "decline"))
 
 (defun t3-code-thread-cancel-approval ()
   "Cancel the turn associated with the current approval request."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (when (yes-or-no-p "Cancel the turn awaiting approval? ")
     (t3-code-thread-respond-approval "cancel")))
@@ -1207,6 +1132,7 @@ An input window already there, or selected, is reused rather than split."
 (defun t3-code-thread-provide-secret ()
   "Provide a secret using masked entry, never the chat composer.
 Quitting entry leaves the request pending.  Secrets are not saved locally."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let* ((item (t3-code-thread--secret-item))
          (id (plist-get item :id))
@@ -1232,6 +1158,7 @@ Quitting entry leaves the request pending.  Secrets are not saved locally."
 
 (defun t3-code-thread-decline-secret ()
   "Explicitly decline a pending secret request."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread--send-secret (t3-code-thread--secret-item) (list :type "decline")))
 
@@ -1280,6 +1207,7 @@ server treats them as unanswered."
 
 (defun t3-code-thread-answer-input ()
   "Answer the pending user-input request at point or the latest one."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let ((item (t3-code-thread--pending-item "user_input_request")))
     (unless item (user-error "No pending input request in this thread"))
@@ -1295,6 +1223,7 @@ server treats them as unanswered."
 
 (defun t3-code-thread-dismiss-input ()
   "Dismiss the pending user-input request without answering."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let ((item (t3-code-thread--pending-item "user_input_request")))
     (unless item (user-error "No pending input request in this thread"))
@@ -1416,17 +1345,30 @@ server treats them as unanswered."
 
 (defun t3-code-thread-select-model ()
   "Choose the provider instance, model and options for subsequent turns."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
-  (unless (t3-code-capability-p t3-code-thread--environment :modelSelection)
-    (user-error "Connected bridge does not support model selection"))
-  (unless (t3-code-thread--thread)
-    (user-error "Thread details have not loaded"))
-  (let ((buffer (current-buffer)))
-    (t3-code-store-with-model-catalog
-     t3-code-thread--environment
-     (lambda (catalog)
-       (when (buffer-live-p buffer)
-         (with-current-buffer buffer (t3-code-thread--select-model catalog)))))))
+  (if t3-code-compose--launch
+      (let ((buffer (current-buffer)))
+        (t3-code-store-with-model-catalog
+         t3-code-compose--environment
+         (lambda (catalog)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (t3-code-compose--apply-launch
+                :modelSelection
+                (t3-code-thread-read-model-selection
+                 catalog (plist-get t3-code-compose--launch :modelSelection))))))))
+    (t3-code-compose--in-chat
+      (unless (t3-code-capability-p t3-code-thread--environment :modelSelection)
+        (user-error "Connected bridge does not support model selection"))
+      (unless (t3-code-thread--thread)
+        (user-error "Thread details have not loaded"))
+      (let ((buffer (current-buffer)))
+        (t3-code-store-with-model-catalog
+         t3-code-thread--environment
+         (lambda (catalog)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer (t3-code-thread--select-model catalog)))))))))
 
 (defun t3-code-thread--effort-descriptor (catalog selection)
   "Return the reasoning effort option descriptor of SELECTION's model in CATALOG."
@@ -1484,25 +1426,39 @@ PICK receives the model's levels and the current one and returns a level."
 (defun t3-code-thread--change-effort (pick)
   "Persist the reasoning effort chosen by PICK for subsequent turns.
 See `t3-code-thread--with-effort' for PICK."
-  (let ((buffer (current-buffer))
-        (selection (plist-get (t3-code-thread--thread) :modelSelection)))
-    (unless selection (user-error "Thread details have not loaded"))
-    (t3-code-store-with-model-catalog
-     t3-code-thread--environment
-     (lambda (catalog)
-       (when (buffer-live-p buffer)
-         (with-current-buffer buffer
-           (let ((next (t3-code-thread--with-effort catalog selection pick)))
-             (unless (equal next selection)
-               (t3-code-thread--set-model-selection next)))))))))
+  (if t3-code-compose--launch
+      (let ((buffer (current-buffer)))
+        (t3-code-store-with-model-catalog
+         t3-code-compose--environment
+         (lambda (catalog)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (t3-code-compose--apply-launch
+                :modelSelection
+                (t3-code-thread--with-effort
+                 catalog (plist-get t3-code-compose--launch :modelSelection) pick)))))))
+    (t3-code-compose--in-chat
+      (let ((buffer (current-buffer))
+            (selection (plist-get (t3-code-thread--thread) :modelSelection)))
+        (unless selection (user-error "Thread details have not loaded"))
+        (t3-code-store-with-model-catalog
+         t3-code-thread--environment
+         (lambda (catalog)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (let ((next (t3-code-thread--with-effort catalog selection pick)))
+                 (unless (equal next selection)
+                   (t3-code-thread--set-model-selection next)))))))))))
 
 (defun t3-code-thread-cycle-effort ()
   "Cycle the reasoning effort used for subsequent turns."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
   (t3-code-thread--change-effort #'t3-code-thread--next-effort))
 
 (defun t3-code-thread-select-effort ()
   "Choose the reasoning effort used for subsequent turns from the minibuffer."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
   (t3-code-thread--change-effort #'t3-code-thread--read-effort))
 
@@ -1517,39 +1473,57 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-set-runtime-mode ()
   "Choose and set the thread runtime mode."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
-  (let ((mode (completing-read
-               "Runtime mode: "
-               '("full-access" "auto" "auto-accept-edits" "approval-required")
-               nil t nil nil (t3-code-thread--current-runtime-mode))))
-    (t3-code-thread--request
-     "thread.runtimeMode.set"
-     (list :threadId t3-code-thread--thread-id
-           :commandId (t3-code-thread--id "runtime-mode")
-           :runtimeMode mode)
-     (format "T3 runtime mode: %s" mode)
-     (lambda (_result)
-       (when (t3-code-thread--thread)
-         (t3-code-thread--set-thread-field :runtimeMode mode))))))
+  (if t3-code-compose--launch
+      (t3-code-compose--apply-launch
+       :runtimeMode
+       (completing-read
+        "Runtime mode: "
+        '("full-access" "auto" "auto-accept-edits" "approval-required")
+        nil t nil nil (plist-get t3-code-compose--launch :runtimeMode)))
+    (t3-code-compose--in-chat
+      (let ((mode (completing-read
+                   "Runtime mode: "
+                   '("full-access" "auto" "auto-accept-edits" "approval-required")
+                   nil t nil nil (t3-code-thread--current-runtime-mode))))
+        (t3-code-thread--request
+         "thread.runtimeMode.set"
+         (list :threadId t3-code-thread--thread-id
+               :commandId (t3-code-thread--id "runtime-mode")
+               :runtimeMode mode)
+         (format "T3 runtime mode: %s" mode)
+         (lambda (_result)
+           (when (t3-code-thread--thread)
+             (t3-code-thread--set-thread-field :runtimeMode mode))))))))
 
 (defun t3-code-thread-set-interaction-mode ()
   "Choose and set default or plan interaction mode."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
-  (let ((mode (completing-read
-               "Interaction mode: " '("default" "plan") nil t nil nil
-               (t3-code-thread--current-interaction-mode))))
-    (t3-code-thread--request
-     "thread.interactionMode.set"
-     (list :threadId t3-code-thread--thread-id
-           :commandId (t3-code-thread--id "interaction-mode")
-           :interactionMode mode)
-     (format "T3 interaction mode: %s" mode)
-     (lambda (_result)
-       (when (t3-code-thread--thread)
-         (t3-code-thread--set-thread-field :interactionMode mode))))))
+  (if t3-code-compose--launch
+      (t3-code-compose--apply-launch
+       :interactionMode
+       (completing-read
+        "Interaction mode: " '("default" "plan") nil t nil nil
+        (plist-get t3-code-compose--launch :interactionMode)))
+    (t3-code-compose--in-chat
+      (let ((mode (completing-read
+                   "Interaction mode: " '("default" "plan") nil t nil nil
+                   (t3-code-thread--current-interaction-mode))))
+        (t3-code-thread--request
+         "thread.interactionMode.set"
+         (list :threadId t3-code-thread--thread-id
+               :commandId (t3-code-thread--id "interaction-mode")
+               :interactionMode mode)
+         (format "T3 interaction mode: %s" mode)
+         (lambda (_result)
+           (when (t3-code-thread--thread)
+             (t3-code-thread--set-thread-field :interactionMode mode))))))))
 
 (defun t3-code-thread-settle ()
   "Move this thread to the settled section and hide its windows on success."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let ((chat (current-buffer)))
     (t3-code-thread--request
@@ -1564,6 +1538,7 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-reactivate ()
   "Reactivate this thread."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread--request
    "thread.settled.set"
@@ -1573,6 +1548,7 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-snooze ()
   "Snooze this thread for a selected duration."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let* ((choice (completing-read "Snooze for: " '("1 hour" "1 day" "1 week") nil t))
          (seconds (pcase choice ("1 hour" 3600) ("1 day" 86400) (_ (* 7 86400))))
@@ -1587,6 +1563,7 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-unsnooze ()
   "Clear the thread snooze."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread--request
    "thread.snooze.set"
@@ -1597,6 +1574,7 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-rename (&optional regenerate)
   "Rename this thread; with prefix argument REGENERATE, let the server title it."
+  (declare (modes t3-code-thread-mode))
   (interactive "P")
   (if regenerate
       (t3-code-thread--command (list :type "thread.metadata.update" :regenerateTitle t)
@@ -1614,6 +1592,7 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-toggle-pin ()
   "Pin or unpin this thread."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (if (eq (plist-get (t3-code-thread--shell-thread) :pinned) t)
       (t3-code-thread--command '(:type "thread.unpin") "T3 thread unpinned")
@@ -1621,17 +1600,20 @@ Copy only the payload and thread plists; timeline items remain shared."
 
 (defun t3-code-thread-archive ()
   "Archive this thread and hide its windows."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread--command '(:type "thread.archive") "T3 thread archived")
   (t3-code-thread-quit))
 
 (defun t3-code-thread-unarchive ()
   "Restore this thread from the archive."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread--command '(:type "thread.unarchive") "T3 thread restored"))
 
 (defun t3-code-thread-delete ()
   "Delete this thread permanently."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (when (yes-or-no-p "Delete this T3 thread permanently? ")
     (t3-code-thread--command '(:type "thread.delete") "T3 thread deleted")))
@@ -1640,6 +1622,7 @@ Copy only the payload and thread plists; timeline items remain shared."
   "Fork the conversation at the turn at point into a new thread.
 With prefix argument LATEST, or outside any turn, fork from the latest
 stable point."
+  (declare (modes t3-code-thread-mode))
   (interactive "P")
   (unless (t3-code-capability-p t3-code-thread--environment :threadLifecycle)
     (user-error "Connected bridge does not support forking"))
@@ -1667,56 +1650,59 @@ stable point."
 
 (defun t3-code-thread-manage-queue ()
   "Edit, cancel, reorder, steer with, or resume queued messages."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
-  (let* ((queued (t3-code-thread--queued))
-         (choices (seq-map-indexed
-                   (lambda (entry index)
-                     (cons (format "%d. %s%s" (1+ index)
-                                   (t3-code-thread--preview (plist-get entry :text) 70)
-                                   (if (eq (plist-get entry :held) t) "  [held]" ""))
-                           index))
-                   queued)))
-    (unless queued (user-error "No queued messages"))
-    (let* ((index (cdr (assoc (completing-read "Queued message: " choices nil t) choices)))
-           (entry (nth index queued))
-           (run-id (plist-get entry :runId))
-           (action (read-multiple-choice
-                    "Queued message"
-                    (append '((?e "edit") (?c "cancel"))
-                            (when (plist-get (t3-code-thread--thread) :activeRunId)
-                              '((?s "steer now")))
-                            (when (> index 0) '((?u "move up")))
-                            (when (< index (1- (length queued))) '((?d "move down")))
-                            (when (seq-some (lambda (entry) (eq (plist-get entry :held) t))
-                                            queued)
-                              '((?r "resume queue")))))))
-      (pcase (car action)
-        (?e (when (eq (plist-get entry :truncated) t)
-              ;; Saving would replace the full message with this preview.
-              (user-error "This queued message is too long to edit here; cancel and resend it"))
-            (let ((text (read-string-from-buffer "Edit queued message" (plist-get entry :text))))
-              (t3-code-thread--command (list :type "queued-run.edit" :runId run-id :text text)
-                                       "T3 queued message edited")))
-        (?c (t3-code-thread--command (list :type "queued-run.cancel" :runId run-id)
-                                     "T3 queued message cancelled"))
-        (?s (t3-code-thread--command
-             (list :type "queued-message.promote-to-steer" :queuedRunId run-id
-                   :targetRunId (plist-get (t3-code-thread--thread) :activeRunId))
-             "T3 queued message sent as steering"))
-        (?u (t3-code-thread--command
-             (list :type "queued-run.reorder" :runId run-id
-                   :beforeRunId (plist-get (nth (1- index) queued) :runId))
-             "T3 queued message moved up"))
-        (?d (t3-code-thread--command
-             (list :type "queued-run.reorder" :runId run-id
-                   :beforeRunId (plist-get (nth (+ index 2) queued) :runId))
-             "T3 queued message moved down"))
-        (?r (t3-code-thread--command '(:type "queue.resume") "T3 queue resumed"))))))
+  (t3-code-compose--in-chat
+    (let* ((queued (t3-code-thread--queued))
+           (choices (seq-map-indexed
+                     (lambda (entry index)
+                       (cons (format "%d. %s%s" (1+ index)
+                                     (t3-code-thread--preview (plist-get entry :text) 70)
+                                     (if (eq (plist-get entry :held) t) "  [held]" ""))
+                             index))
+                     queued)))
+      (unless queued (user-error "No queued messages"))
+      (let* ((index (cdr (assoc (completing-read "Queued message: " choices nil t) choices)))
+             (entry (nth index queued))
+             (run-id (plist-get entry :runId))
+             (action (read-multiple-choice
+                      "Queued message"
+                      (append '((?e "edit") (?c "cancel"))
+                              (when (plist-get (t3-code-thread--thread) :activeRunId)
+                                '((?s "steer now")))
+                              (when (> index 0) '((?u "move up")))
+                              (when (< index (1- (length queued))) '((?d "move down")))
+                              (when (seq-some (lambda (entry) (eq (plist-get entry :held) t))
+                                              queued)
+                                '((?r "resume queue")))))))
+        (pcase (car action)
+          (?e (when (eq (plist-get entry :truncated) t)
+                ;; Saving would replace the full message with this preview.
+                (user-error "This queued message is too long to edit here; cancel and resend it"))
+              (let ((text (read-string-from-buffer "Edit queued message" (plist-get entry :text))))
+                (t3-code-thread--command (list :type "queued-run.edit" :runId run-id :text text)
+                                         "T3 queued message edited")))
+          (?c (t3-code-thread--command (list :type "queued-run.cancel" :runId run-id)
+                                       "T3 queued message cancelled"))
+          (?s (t3-code-thread--command
+               (list :type "queued-message.promote-to-steer" :queuedRunId run-id
+                     :targetRunId (plist-get (t3-code-thread--thread) :activeRunId))
+               "T3 queued message sent as steering"))
+          (?u (t3-code-thread--command
+               (list :type "queued-run.reorder" :runId run-id
+                     :beforeRunId (plist-get (nth (1- index) queued) :runId))
+               "T3 queued message moved up"))
+          (?d (t3-code-thread--command
+               (list :type "queued-run.reorder" :runId run-id
+                     :beforeRunId (plist-get (nth (+ index 2) queued) :runId))
+               "T3 queued message moved down"))
+          (?r (t3-code-thread--command '(:type "queue.resume") "T3 queue resumed")))))))
 
 ;;;; History
 
 (defun t3-code-thread-load-older ()
   "Load the page of history before the oldest loaded item."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (unless (eq (plist-get t3-code-thread--payload :hasOlderHistory) t)
     (user-error "All history is loaded"))
@@ -1795,7 +1781,7 @@ PLACE is the worktree directory, after the host of a remote server."
                                       60 nil nil "…"))))
 
 (defun t3-code-thread--update-names (&optional force)
-  "Rename the chat and its hidden input after the worktree and title.
+  "Rename the chat and its input after the worktree and title.
 Only a changed name renames, unless FORCE."
   (when-let* ((name (and t3-code-thread--environment (t3-code-thread--name)))
               ((or force (not (equal name t3-code-thread--name)))))
@@ -1803,7 +1789,7 @@ Only a changed name renames, unless FORCE."
     (rename-buffer (format "*%s*" name) t)
     (when (buffer-live-p t3-code-thread--composer)
       (with-current-buffer t3-code-thread--composer
-        (rename-buffer (format " *%s · input*" name) t)))))
+        (rename-buffer (format "*%s · input*" name) t)))))
 
 (defun t3-code-thread--resolve-file (candidate root &optional prefix)
   "Resolve CANDIDATE against server path ROOT; return (FILE LINE COLUMN).
@@ -1859,6 +1845,7 @@ pick which host a TRAMP connection goes to."
 (defun t3-code-thread-visit-at-point (&optional invert)
   "Visit the URL or file reference at point; return non-nil when one exists.
 With prefix argument INVERT, invert `t3-code-visit-file-other-window'."
+  (declare (modes t3-code-thread-mode))
   (interactive "P")
   (let ((link (t3-code-thread--markdown-link-at-point))
         (url (get-text-property (point) 't3-code-url)))
@@ -1873,6 +1860,7 @@ With prefix argument INVERT, invert `t3-code-visit-file-other-window'."
 (defun t3-code-thread-ret (&optional invert)
   "Act on point: inspect attention, load history, answer, visit, or fold.
 With prefix argument INVERT, invert where files are visited."
+  (declare (modes t3-code-thread-mode))
   (interactive "P")
   (let ((row (t3-code-thread--row-at-point))
         (item (t3-code-thread--item-by-id (t3-code-thread--item-at-point))))
@@ -1890,6 +1878,7 @@ With prefix argument INVERT, invert where files are visited."
 
 (defun t3-code-thread-open-worktree ()
   "Open the thread worktree in Dired."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (dired (or (t3-code-thread--directory)
              (user-error "Thread worktree is not accessible: %s"
@@ -1897,22 +1886,23 @@ With prefix argument INVERT, invert where files are visited."
 
 (defun t3-code-thread-open-status ()
   "Open a version-control status/diff view for the worktree."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let ((path (or (t3-code-thread--directory)
                   (user-error "Thread worktree is not accessible: %s"
                               (t3-code-thread--worktree-path)))))
-    (if (fboundp 'magit-status)
-        (magit-status path)
-      (vc-dir path))))
+    (funcall t3-code-status-function path)))
 
 (defun t3-code-thread-copy-thread-id ()
   "Copy the current thread ID."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (kill-new t3-code-thread--thread-id)
   (message "Copied T3 thread ID"))
 
 (defun t3-code-thread-copy-run-id ()
   "Copy the active run ID."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let ((id (plist-get (t3-code-thread--thread) :activeRunId)))
     (unless id (user-error "No active run"))
@@ -1921,12 +1911,14 @@ With prefix argument INVERT, invert where files are visited."
 
 (defun t3-code-thread-copy-last-message ()
   "Copy the text of the last assistant message."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
   (interactive)
-  (let ((item (seq-find (lambda (item) (equal (plist-get item :type) "assistant_message"))
-                        (reverse (t3-code-thread--items)))))
-    (unless item (user-error "No assistant message loaded"))
-    (kill-new (plist-get item :text))
-    (message "Copied last assistant message")))
+  (t3-code-compose--in-chat
+    (let ((item (seq-find (lambda (item) (equal (plist-get item :type) "assistant_message"))
+                          (reverse (t3-code-thread--items)))))
+      (unless item (user-error "No assistant message loaded"))
+      (kill-new (plist-get item :text))
+      (message "Copied last assistant message"))))
 
 ;;;; Menu
 
@@ -1948,17 +1940,19 @@ With prefix argument INVERT, invert where files are visited."
    ["Message"
     ("m" "start thread" t3-code-compose-send)]
    ["Modes"
-    ("M" "provider / model" t3-code-compose-select-model
+    ("M" "provider / model" t3-code-thread-select-model
      :if t3-code-thread--model-selection-supported-p)
-    ("t" t3-code-compose-select-effort
+    ("t" t3-code-thread-select-effort
      :description (lambda ()
                     (format "reasoning effort: %s"
                             (or (t3-code-thread--effort-default
                                  (plist-get t3-code-compose--launch :modelSelection))
                                 "default")))
      :if t3-code-thread--model-selection-supported-p)
-    ("p" "plan / default" t3-code-compose-set-interaction-mode)
-    ("P" "runtime mode" t3-code-compose-set-runtime-mode)]])
+    ("p" "plan / default" t3-code-thread-set-interaction-mode)
+    ("P" "runtime mode" t3-code-thread-set-runtime-mode)]])
+
+(function-put 't3-code-compose-launch-actions 'command-modes '(t3-code-compose-mode))
 
 (transient-define-prefix t3-code-thread-actions ()
   "Actions for the current T3 thread."
@@ -1969,9 +1963,9 @@ With prefix argument INVERT, invert where files are visited."
     ("b" "ledger" t3-code-ledger)
     ("/" "search" t3-code-search-threads :if t3-code-thread--lifecycle-p)
     ("f" "fork at point" t3-code-thread-fork :if t3-code-thread--lifecycle-p)
-    ("T" "reconnect (new token)" t3-code-thread-reconnect-with-token)]
+    ("T" "reconnect (new token)" t3-code-reconnect-with-token)]
    ["Message"
-    ("m" "compose" t3-code-thread-compose-auto)
+    ("m" "compose" t3-code-thread-compose)
     ("e" "steer" t3-code-thread-compose-steer)
     ("q" "queue" t3-code-thread-compose-queue)
     ("Q" "queued messages" t3-code-thread-manage-queue :if t3-code-thread--lifecycle-p)
@@ -2017,15 +2011,32 @@ With prefix argument INVERT, invert where files are visited."
     ("c" "copy thread ID" t3-code-thread-copy-thread-id)
     ("C" "copy run ID" t3-code-thread-copy-run-id)]])
 
+(function-put 't3-code-thread-actions 'command-modes '(t3-code-thread-mode))
+
+(defun t3-code-thread-menu ()
+  "Open the action menu for the current chat or input buffer."
+  (declare (modes t3-code-thread-mode t3-code-compose-mode))
+  (interactive)
+  (cond
+   (t3-code-compose--launch
+    (call-interactively #'t3-code-compose-launch-actions))
+   ((derived-mode-p 't3-code-compose-mode)
+    (let ((chat (t3-code-compose--chat-buffer)))
+      (unless chat (user-error "This input is not attached to an open thread"))
+      (select-window (or (get-buffer-window chat) (display-buffer chat)))
+      (call-interactively #'t3-code-thread-actions)))
+   (t
+    (call-interactively #'t3-code-thread-actions))))
+
 ;;;; Chat buffer
 
-(defun t3-code-thread-reconnect (&optional restart)
+(defun t3-code-thread--revert (&optional _ignore-auto _noconfirm)
   "Refresh this thread without restarting the shared bridge.
-With prefix argument RESTART (`C-u g'), restart the bridge (prompting for
-a new token if authentication failed, or always with `C-u C-u g').
-Plain refresh never asks for a token, even after a disconnect."
-  (interactive "P")
-  (let ((environment t3-code-thread--environment))
+With prefix argument (`\\[universal-argument] \\[revert-buffer]'), restart the
+bridge (prompting for a new token if authentication failed, or always with
+double prefix).  Plain refresh never asks for a token."
+  (let ((environment t3-code-thread--environment)
+        (restart current-prefix-arg))
     (cond
      (restart
       (t3-code-reconnect environment (equal restart '(16))))
@@ -2036,13 +2047,9 @@ Plain refresh never asks for a token, even after a disconnect."
      (t
       (user-error "T3 bridge is not ready; use C-u g to reconnect")))))
 
-(defun t3-code-thread-reconnect-with-token ()
-  "Prompt for a fresh bearer token and reconnect this thread's bridge."
-  (interactive)
-  (t3-code-reconnect t3-code-thread--environment t))
-
 (defun t3-code-thread-quit ()
   "Hide this frame's thread and input windows without stopping work."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread--hide-windows))
 
@@ -2076,15 +2083,13 @@ With ALL-FRAMES non-nil, hide their windows on every frame."
   "f" #'t3-code-thread-fork
   "o" #'t3-code-thread-load-older
   "G" #'t3-code-thread-jump-to-latest
-  "M-w" #'t3-code-thread-copy
-  "?" #'t3-code-thread-actions
-  "." #'t3-code-thread-actions
-  "m" #'t3-code-thread-compose-auto
-  "i" #'t3-code-thread-compose-auto
+  "?" #'t3-code-thread-menu
+  "." #'t3-code-thread-menu
+  "m" #'t3-code-thread-compose
+  "i" #'t3-code-thread-compose
   "a" #'t3-code-thread-compose-end
-  "g" #'t3-code-thread-reconnect
   "q" #'t3-code-thread-quit
-  "C-c C-p" #'t3-code-thread-actions
+  "C-c C-p" #'t3-code-thread-menu
   "C-c C-k" #'t3-code-thread-interrupt
   "C-c C-m" #'t3-code-thread-select-model
   "C-c C-t" #'t3-code-thread-cycle-effort
@@ -2097,8 +2102,10 @@ With ALL-FRAMES non-nil, hide their windows on every frame."
 (define-derived-mode t3-code-thread-mode special-mode "T3-Chat"
   "Major mode for a live T3 conversation.
 \\{t3-code-thread-mode-map}"
+  :interactive nil
   (setq header-line-format
         '(:eval (t3-code-thread--escape-header (t3-code-thread--header-line))))
+  (setq-local revert-buffer-function #'t3-code-thread--revert)
   (t3-code-thread-render-setup)
   (visual-line-mode 1)
   (add-hook 't3-code-thread-refresh-hook #'t3-code-thread--update-phase nil t)
@@ -2151,40 +2158,45 @@ only synchronization proves that its stream has recovered."
       (t3-code-thread--update-phase)
       (t3-code-thread--request-refresh))))
 
-(defvar t3-code-thread--display-action
-  '((display-buffer-reuse-window display-buffer-same-window))
-  "Chats replace the selected window, like visiting a file.
-`display-buffer-alist' entries still take precedence.")
-
-(defun t3-code-thread--select-chat-window ()
-  "Choose a usable chat window without replacing a protected composer.
-Follow the input's buffer link, not geometry: a file or Help window may
-now sit between chat and input.  Prefer a taller window over splitting
-a small auxiliary window, without deleting unrelated windows."
+(defun t3-code-display-in-chat-window (buffer alist)
+  "Display BUFFER in the chat window associated with the selected input.
+Returns nil when not invoked from an input window so `display-buffer'
+falls through to its next action (such as `display-buffer-same-window')."
   (when (t3-code-compose--input-window-p (selected-window))
     (let* ((input (window-buffer))
            (origin (buffer-local-value 't3-code-compose--origin-buffer input))
-           (chat-window (and (buffer-live-p origin) (get-buffer-window origin))))
-      (when chat-window (select-window chat-window))))
-  (when (or (t3-code-compose--input-window-p (selected-window))
-            (< (window-total-height) (+ window-min-height t3-code-input-window-min-height 2)))
-    (when-let* ((target
-                (car (sort (seq-remove #'t3-code-compose--input-window-p (window-list))
-                           (lambda (a b) (> (window-total-height a) (window-total-height b)))))))
-      (select-window target))))
+           (chat-window (or (and (buffer-live-p origin) (get-buffer-window origin))
+                            (window-in-direction 'above))))
+      (when (and chat-window (not (t3-code-compose--input-window-p chat-window)))
+        (window--display-buffer buffer chat-window 'reuse alist)))))
+
+(defvar t3-code-thread--display-action
+  '((display-buffer-reuse-window
+     t3-code-display-in-chat-window
+     display-buffer-same-window))
+  "Default `display-buffer' action for T3 chats and ledgers.
+`display-buffer-alist' entries always take precedence.")
 
 (defun t3-code-thread-display-other-buffer (buffer)
   "Display BUFFER in the chat window without leaving a stray composer."
-  (t3-code-thread--select-chat-window)
-  (when (derived-mode-p 't3-code-thread-mode)
-    (when (buffer-live-p t3-code-thread--composer)
-      (dolist (window (get-buffer-window-list t3-code-thread--composer nil))
-        (when (window-parent window) (delete-window window)))))
+  (let ((chat-window (if (t3-code-compose--input-window-p (selected-window))
+                         (when-let* ((origin (buffer-local-value
+                                              't3-code-compose--origin-buffer
+                                              (window-buffer))))
+                           (get-buffer-window origin))
+                       (selected-window))))
+    (when (and chat-window
+               (with-current-buffer (window-buffer chat-window)
+                 (derived-mode-p 't3-code-thread-mode)))
+      (when-let* ((composer (buffer-local-value 't3-code-thread--composer
+                                                (window-buffer chat-window)))
+                  ((buffer-live-p composer)))
+        (dolist (window (get-buffer-window-list composer nil))
+          (quit-window nil window)))))
   (pop-to-buffer buffer t3-code-thread--display-action))
 
 (defun t3-code-thread-show (chat &optional focus-input)
   "Display CHAT with its input window; select the input when FOCUS-INPUT."
-  (t3-code-thread--select-chat-window)
   (pop-to-buffer chat t3-code-thread--display-action)
   (with-current-buffer chat
     (when (or focus-input (not (eq t3-code-input-window-display 'hidden)))
@@ -2215,7 +2227,6 @@ a small auxiliary window, without deleting unrelated windows."
                    (with-current-buffer buffer
                      (t3-code-thread--receive message)))))))
       (t3-code-thread--refresh))
-    (t3-code-thread--select-chat-window)
     (pop-to-buffer buffer t3-code-thread--display-action)
     (with-current-buffer buffer
       (when fresh (t3-code-thread-jump-to-latest))

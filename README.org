@@ -14,6 +14,10 @@ Add this checkout to =load-path= and load the client:
 #+begin_src emacs-lisp
 (add-to-list 'load-path "/path/to/emacs-t3-code")
 (require 't3-code)
+;; Optional: bind the global prefix map (like `project-prefix-map')
+(keymap-global-set "C-c t" t3-code-prefix-map)
+;; Optional: persist sent prompt history across sessions
+;; (add-to-list 'savehist-additional-variables 't3-code-prompt-history)
 #+end_src
 
 Put that fork's =t3= executable in =exec-path=. If running from a source
