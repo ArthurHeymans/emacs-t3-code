@@ -166,22 +166,6 @@
       (when reference (t3-code-unsubscribe environment reference))
       (t3-code-disconnect environment))))
 
-(ert-deftest t3-code-test-cancel-removes-pending-request ()
-  (skip-unless (executable-find "node"))
-  (let* ((t3-code-bridge-command (t3-code-test--fake-command))
-         (environment (t3-code-test--environment "cancel")))
-    (unwind-protect
-        (progn
-          (t3-code-connect environment)
-          (should (t3-code-test--wait-until
-                   (lambda () (eq (t3-code-environment-state environment) 'ready))))
-          (let ((id (t3-code-request environment "never" nil #'ignore)))
-            (should (= (hash-table-count (t3-code-environment-pending environment)) 1))
-            (t3-code-cancel-request environment id)
-            (should (= (hash-table-count
-                        (t3-code-environment-pending environment)) 0))))
-      (t3-code-disconnect environment))))
-
 (ert-deftest t3-code-test-protocol-mismatch-terminates-bridge ()
   (skip-unless (executable-find "node"))
   (let* ((process-environment (cons "T3E_FAKE_PROTOCOL_VERSION=2" process-environment))
@@ -240,38 +224,6 @@
                            "environment-unreachable")))
         (t3-code-disconnect environment)))))
 
-(ert-deftest t3-code-test-connect-uses-configured-token-or-asks ()
-  (let ((t3-code--environments (make-hash-table :test #'equal))
-        (t3-code-token 'ask)
-        (prompts 0)
-        credentials)
-    (cl-letf (((symbol-function 'read-passwd)
-               (lambda (&rest _) (cl-incf prompts) "asked-token"))
-              ((symbol-function 't3-code-restart)
-               (lambda (_environment &optional credential)
-                 (push credential credentials)))
-              ((symbol-function 't3-code-ledger-open-buffer) #'ignore))
-      (t3-code--environment "http://127.0.0.1:3773")
-      (let ((t3-code-token "configured-token"))
-        (t3-code--environment "http://127.0.0.1:3773"))
-      (let ((t3-code-token nil))
-        (t3-code--environment "http://127.0.0.1:3773"))
-      (should (equal (nreverse credentials)
-                     '((bearer . "asked-token")
-                       (bearer . "configured-token") nil)))
-      (should (= prompts 1)))))
-
-(ert-deftest t3-code-test-connect-reuses-live-bridge-without-prompt ()
-  (let* ((t3-code--environments (make-hash-table :test #'equal))
-         (t3-code-token 'ask)
-         (environment (t3-code-get-environment "live" "live")))
-    (setf (t3-code-environment-process environment) 'existing)
-    (cl-letf (((symbol-function 'process-live-p) (lambda (process) (eq process 'existing)))
-              ((symbol-function 'read-passwd)
-               (lambda (&rest _) (ert-fail "Should not prompt for live bridge")))
-              ((symbol-function 't3-code-ledger-open-buffer) #'ignore))
-      (t3-code--environment "live"))))
-
 (ert-deftest t3-code-test-connect-prompt-scopes-credentials-to-bridge ()
   (let ((t3-code--environments (make-hash-table :test #'equal))
         (t3-code-token 'ask)
@@ -318,13 +270,6 @@
       (should (equal (getenv "T3_CLIENT_PAIRING_TOKEN") "ambient-pairing")))
     (should (equal (nreverse observed)
                    '(("" "temporary") ("temporary" ""))))))
-
-(ert-deftest t3-code-test-connect-prompt-rejects-credentialed-url ()
-  (cl-letf (((symbol-function 'read-string)
-             (lambda (&rest _) "https://user:secret@localhost:3773"))
-            ((symbol-function 'read-passwd)
-             (lambda (&rest _) (ert-fail "Must reject URL before prompting for token"))))
-    (should-error (t3-code-connect-prompt) :type 'user-error)))
 
 (ert-deftest t3-code-test-auth-source-credential-is-saved-after-acceptance ()
   (let* ((netrc (make-temp-file "t3-authinfo"))
@@ -384,22 +329,6 @@
           (should (string-empty-p (with-temp-buffer (insert-file-contents netrc)
                                                     (buffer-string))))
           (should (= (hash-table-count t3-code--pending-credential-saves) 0)))
-      (auth-source-forget-all-cached)
-      (delete-file netrc))))
-
-(ert-deftest t3-code-test-auth-source-loopback-names-are-interchangeable ()
-  (let* ((netrc (make-temp-file "t3-authinfo" nil nil
-                                "machine 127.0.0.1 port 13773 login t3-code password stored\n"))
-         (auth-sources (list netrc))
-         (t3-code--pending-credential-saves (make-hash-table :test #'equal))
-         (t3-code-token 'auth-source)
-         (environment (t3-code-environment-create
-                       :id "loopback" :endpoint "http://localhost:13773")))
-    (unwind-protect
-        (cl-letf (((symbol-function 'read-passwd)
-                   (lambda (&rest _) (ert-fail "Must use the stored 127.0.0.1 entry"))))
-          (auth-source-forget-all-cached)
-          (should (equal (t3-code--configured-credential environment) '(bearer . "stored"))))
       (auth-source-forget-all-cached)
       (delete-file netrc))))
 

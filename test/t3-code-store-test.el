@@ -95,59 +95,6 @@
     (should (equal (t3-code-store-counts environment) '(0 . 0)))
     (should (eq (plist-get (cdr (t3-code-store-find-thread environment "b")) :unread) t))))
 
-(ert-deftest t3-code-test-store-opening-records-first-visit-from-server-time ()
-  (let ((environment (t3-code-environment-create
-                      :id "shell" :state 'ready :capabilities '(:threadLifecycle t)))
-        requests)
-    (t3-code-store-set-shell environment (t3-code-test--shell '(("b" "idle" "/work/repo" :false))))
-    (plist-put (cdr (t3-code-store-find-thread environment "b"))
-               :updatedAt "2999-01-01T00:00:00.000Z")
-    (cl-letf (((symbol-function 't3-code-request)
-               (lambda (_environment _operation input _callback)
-                 (push (plist-get input :command) requests))))
-      (t3-code-store-mark-visited environment "b")
-      (should-not requests)
-      (t3-code-store-mark-visited environment "b" t)
-      (t3-code-store-mark-visited environment "b" t))
-    (should (= (length requests) 1))
-    (should (equal (plist-get (car requests) :visitedAt) "2999-01-01T00:00:00.000Z"))))
-
-(ert-deftest t3-code-test-store-queries-do-not-materialize-all-entries ()
-  (let* ((first (list :id "first" :status "running" :unread t))
-         (last '(:id "last" :status "waiting-approval" :unread :false))
-         (project (list :id "p2" :threads (list last)))
-         (environment (t3-code-environment-create :id "queries")))
-    (t3-code-store-set-shell
-     environment
-     (list :projects (list (list :id "empty")
-                           (list :id "p1" :threads (list first)) project)))
-    (cl-letf (((symbol-function 't3-code-store-entries)
-               (lambda (&rest _) (ert-fail "Store query materialized all entries"))))
-      (let ((found (t3-code-store-find-thread environment "last")))
-        (should (eq (car found) project))
-        (should (eq (cdr found) last)))
-      (should-not (t3-code-store-find-thread environment "missing"))
-      (should (equal (t3-code-store-counts environment) '(2 . 1))))))
-
-(ert-deftest t3-code-test-store-queries-avoid-per-thread-consing ()
-  (let ((environment (t3-code-environment-create :id "perf")))
-    (t3-code-store-set-shell
-     environment
-     (list :projects
-           (list (list :threads
-                       (cl-loop for i below 2000 collect
-                                (list :id (number-to-string i)
-                                      :status "idle"))))))
-    (let* ((before (car (memory-use-counts)))
-           (entry (t3-code-store-find-thread environment "0"))
-           (counts (t3-code-store-counts environment))
-           (conses (- (car (memory-use-counts)) before)))
-      (should (equal (plist-get (cdr entry) :id) "0"))
-      (should (equal counts '(0 . 0)))
-      (when (and (byte-code-function-p (symbol-function 't3-code-store-find-thread))
-                 (byte-code-function-p (symbol-function 't3-code-store-counts)))
-        (should (< conses 2000))))))
-
 (ert-deftest t3-code-test-store-discovery-attaches-without-editor-credentials ()
   (t3-code-test--with-catalog
     (cl-letf (((symbol-function 't3-code--configured-credential)

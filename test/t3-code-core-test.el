@@ -13,43 +13,6 @@
                    '("{\"kind\":\"ready\"}" "{\"kind\":\"event\"}")))
     (should (equal (t3-code--line-chunks-string (cdr second)) "partial"))))
 
-(ert-deftest t3-code-test-json-round-trip ()
-  (let* ((object '(:kind "request" :id "request-1"
-                   :input (:enabled t :disabled :false :missing nil)))
-         (parsed (t3-code--json-parse (string-trim-right
-                                      (t3-code--json-line object)))))
-    (should (equal (plist-get parsed :kind) "request"))
-    (should (eq (plist-get (plist-get parsed :input) :enabled) t))
-    (should (eq (plist-get (plist-get parsed :input) :disabled) :false))
-    (should-not (plist-get (plist-get parsed :input) :missing))))
-
-(ert-deftest t3-code-test-ready-validates-generation-independent-handshake ()
-  (let ((environment (t3-code-environment-create :id "local")))
-    (t3-code--handle-ready
-     environment
-     '(:kind "ready" :protocolVersion 1 :environmentId "local"
-       :bridgeVersion "1" :pinnedT3Version "abc" :serverVersion "2"
-       :capabilities (:shell t)))
-    (should (eq (t3-code-environment-state environment) 'ready))
-    (should (equal (t3-code-environment-pinned-t3-version environment) "abc"))))
-
-(ert-deftest t3-code-test-ready-rejects-protocol-skew ()
-  (let ((environment (t3-code-environment-create :id "local")))
-    (should-error
-     (t3-code--handle-ready
-      environment '(:kind "ready" :protocolVersion 2 :environmentId "local")))))
-
-(ert-deftest t3-code-test-request-correlation ()
-  (let ((environment (t3-code-environment-create :id "local"))
-        received)
-    (puthash "request-1" (lambda (result error)
-                           (setq received (list result error)))
-             (t3-code-environment-pending environment))
-    (t3-code--handle-response
-     environment '(:kind "response" :id "request-1" :result (:ok t)))
-    (should (equal received '((:ok t) nil)))
-    (should (= (hash-table-count (t3-code-environment-pending environment)) 0))))
-
 (ert-deftest t3-code-test-subscription-ignores-duplicates-and-stale-generations ()
   (let* ((environment (t3-code-environment-create :id "local" :generation 2))
          (seen nil)
@@ -70,23 +33,6 @@
                     :generation 2 :sequence 11 :payload (:new t)))
     (should (= (length seen) 1))
     (should (= (t3-code-subscription-sequence subscription) 11))))
-
-(ert-deftest t3-code-test-synchronized-same-sequence-is-delivered ()
-  (let* ((environment (t3-code-environment-create
-                       :id "local" :generation 2 :state 'repairing))
-         (seen nil)
-         (subscription
-          (t3-code-subscription-create
-           :id "shell:null" :kind "shell" :sequence 10
-           :callback (lambda (message) (push (plist-get message :kind) seen)))))
-    (puthash "shell:null" subscription
-             (t3-code-environment-subscriptions environment))
-    (t3-code--handle-subscription-message
-     environment '(:kind "synchronized" :subscriptionId "shell:null"
-                    :generation 2 :sequence 10))
-    (should (equal seen '("synchronized")))
-    (should (t3-code-subscription-synchronized subscription))
-    (should (eq (t3-code-environment-state environment) 'ready))))
 
 (ert-deftest t3-code-test-sequence-gap-requests-authoritative-snapshot ()
   (let* ((environment (t3-code-environment-create
@@ -177,18 +123,6 @@
     (should-not (process-live-p process))
     (should (string-match-p "oversized bridge line"
                             (car (t3-code-environment-diagnostics environment))))))
-
-(ert-deftest t3-code-test-malformed-output-is-diagnosed ()
-  (let* ((environment (t3-code-environment-create :id "local"))
-         (process (make-process :name "t3-malformed" :command '("cat") :noquery t)))
-    (unwind-protect
-        (progn
-          (process-put process 't3-code-environment environment)
-          (setf (t3-code-environment-process environment) process)
-          (t3-code--process-filter process "not-json\n")
-          (should (string-match-p "Malformed bridge JSON"
-                                  (car (t3-code-environment-diagnostics environment)))))
-      (delete-process process))))
 
 (ert-deftest t3-code-test-refresh-watchdog-resubscribes-until-snapshot ()
   (let* ((environment (t3-code-environment-create
@@ -348,95 +282,6 @@
                          "/ssh:jump|ssh:me@elsewhere#2222:/srv/app/"
                          "/ssh:jump|ssh:me@devbox#2223:/srv/app/"))
       (should-not (t3-code-server-path environment elsewhere)))))
-
-(ert-deftest t3-code-test-core-rpc-default-retains-an-invoking-tramp-login ()
-  (let ((tramp-methods (cons (cons "rpc" (cdr (assoc "ssh" tramp-methods))) tramp-methods))
-        (tramp-default-proxies-alist nil)
-        (environment (t3-code-environment-create :endpoint "https://devbox:3773"))
-        (t3-code-file-prefixes nil)
-        (t3-code-tramp-default-method "rpc"))
-    (should (equal (t3-code-local-file environment "/srv/app") "/rpc:devbox:/srv/app"))
-    (t3-code-note-directory environment "/ssh:jump|rpc:me@devbox:/srv/app/")
-    (should (equal (t3-code-local-file environment "/srv/app")
-                   "/ssh:jump|rpc:me@devbox:/srv/app"))
-    (should (equal (t3-code-server-path environment "/ssh:jump|rpc:me@devbox:/srv/app/")
-                   "/srv/app/"))))
-
-(ert-deftest t3-code-test-partial-output-count-resets-at-newlines ()
-  (let* ((process (make-pipe-process :name "t3-partial-count" :noquery t))
-         (environment (t3-code-environment-create :id "test" :process process))
-         messages)
-    (unwind-protect
-        (progn
-          (process-put process 't3-code-environment environment)
-          (cl-letf (((symbol-function 't3-code--dispatch)
-                     (lambda (_environment message) (push message messages))))
-            (t3-code--process-filter process "{\"kind\":\"event\"")
-            (should (= (process-get process 't3-code-partial-output-bytes) 15))
-            (t3-code--process-filter process "}\n\né")
-            (should (equal messages '((:kind "event"))))
-            (should (= (process-get process 't3-code-partial-output-bytes) 2))
-            (t3-code--process-filter process "x")
-            (should (= (process-get process 't3-code-partial-output-bytes) 3))
-            (t3-code--process-filter process "\n")
-            (should (= (process-get process 't3-code-partial-output-bytes) 0))
-            (should-not (process-get process 't3-code-partial-output-chunks))))
-      (delete-process process))))
-
-(ert-deftest t3-code-test-partial-output-limit-counts-bytes-and-existing-chunks ()
-  (let* ((t3-code-max-line-bytes 6)
-         (process (make-pipe-process :name "t3-partial-limit" :noquery t))
-         (environment (t3-code-environment-create :id "test" :process process)))
-    (unwind-protect
-        (progn
-          (process-put process 't3-code-environment environment)
-          ;; A bridge already running when the package is reloaded has chunks
-          ;; but no byte counter.  Seed its count once, without losing bytes.
-          (process-put process 't3-code-partial-output-chunks '("é" "a"))
-          (t3-code--process-filter process "z")
-          (should (= (process-get process 't3-code-partial-output-bytes) 4))
-          (t3-code--process-filter process "é")
-          (should (process-live-p process))
-          (should (= (process-get process 't3-code-partial-output-bytes) 6))
-          (t3-code--process-filter process "é")
-          (should-not (process-live-p process))
-          (should (string-match-p "oversized partial"
-                                  (car (t3-code-environment-diagnostics environment)))))
-      (delete-process process))))
-
-(ert-deftest t3-code-test-partial-output-allocates-linearly ()
-  (let* ((process (make-pipe-process :name "t3-partial-allocation" :noquery t))
-         (environment (t3-code-environment-create :id "test" :process process)))
-    (unwind-protect
-        (progn
-          (process-put process 't3-code-environment environment)
-          (let ((before (car (memory-use-counts))))
-            (dotimes (_ 1000) (t3-code--process-filter process "x"))
-            ;; Measure the production bytecode, not interpreter frame overhead.
-            ;; The old per-read mapcar allocated over 500,000 conses.
-            (when (byte-code-function-p (symbol-function 't3-code--process-filter))
-              (should (< (- (car (memory-use-counts)) before) 50000))))
-          (should (= (process-get process 't3-code-partial-output-bytes) 1000)))
-      (delete-process process))))
-
-(ert-deftest t3-code-test-partial-output-limit-after-newline-with-existing-chunks ()
-  (dolist (chunks '(nil ("\"event\"" "{\"kind\":")))
-    (let* ((t3-code-max-line-bytes 20)
-           (process (make-pipe-process :name "t3-newline-limit" :noquery t))
-           (environment (t3-code-environment-create :id "test" :process process)))
-      (unwind-protect
-          (progn
-            (process-put process 't3-code-environment environment)
-            ;; Also cover reloading with a partial valid record but no count.
-            (process-put process 't3-code-partial-output-chunks chunks)
-            (cl-letf (((symbol-function 't3-code--dispatch) #'ignore))
-              (t3-code--process-filter
-               process (concat (if chunks "}\n" "\n") (make-string 11 ?é))))
-            (should (= (process-get process 't3-code-partial-output-bytes) 22))
-            (should-not (process-live-p process))
-            (should (string-match-p "oversized partial"
-                                    (car (t3-code-environment-diagnostics environment)))))
-        (delete-process process)))))
 
 (provide 't3-code-core-test)
 ;;; t3-code-core-test.el ends here

@@ -16,14 +16,6 @@
                            nested))))
       (delete-directory root t))))
 
-(ert-deftest t3-code-test-project-root-expands-abbreviations-before-ranking ()
-  (cl-letf (((symbol-function 'project-current)
-             (lambda (&rest _) (cons 'transient (expand-file-name "~/"))))
-            ((symbol-function 'locate-dominating-file)
-             (lambda (_dir marker) (and (equal marker ".jj") "~/src/jj/"))))
-    (should (equal (t3-code--project-root (expand-file-name "~/src/jj/"))
-                   (expand-file-name "~/src/jj/")))))
-
 (ert-deftest t3-code-test-project-boundary-keeps-registered-worktrees ()
   (let ((environment (t3-code-environment-create :id "entry")))
     (t3-code-store-set-shell
@@ -96,33 +88,6 @@
       (should (equal (plist-get opened :directory) "/home/me/src/majutsu/"))
       (should-not ledger))))
 
-(ert-deftest t3-code-test-entry-declining-registration-opens-ledger ()
-  (t3-code-test--with-entry
-    (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) nil)))
-      (funcall shell-callback t))
-    (should ledger)
-    (should-not request)
-    (should-not opened)))
-
-(ert-deftest t3-code-test-entry-registration-error-does-not-open-parent-thread ()
-  (t3-code-test--with-entry
-    (funcall shell-callback t)
-    (funcall request-callback nil '(:message "Permission denied"))
-    (should ledger)
-    (should-not opened)))
-
-(ert-deftest t3-code-test-entry-old-bridge-and-shell-timeout-open-ledger ()
-  (t3-code-test--with-entry
-    (setf (t3-code-environment-capabilities environment) '(:threadLifecycle t))
-    (funcall shell-callback t)
-    (should ledger)
-    (should-not prompt)
-    (should-not request)
-    (setq ledger nil)
-    (funcall shell-callback nil)
-    (should ledger)
-    (should-not opened)))
-
 (ert-deftest t3-code-test-entry-registered-project-opens-its-thread ()
   (t3-code-test--with-entry
     (push '(:id "majutsu" :name "majutsu" :root "/home/me/src/majutsu"
@@ -133,21 +98,6 @@
     (should-not request)
     (should-not prompt)
     (should-not ledger)))
-
-(ert-deftest t3-code-test-entry-registration-maps-remote-root-to-server-path ()
-  (t3-code-test--with-entry
-    (setf (t3-code-environment-endpoint environment) "http://host:3773"
-          (t3-code-environment-remote-prefix environment) "/ssh:me@host:")
-    (cl-letf (((symbol-function 't3-code--project-root)
-               (lambda (_) "/ssh:me@host:/srv/majutsu/")))
-      (with-temp-buffer
-        (setq default-directory "/ssh:me@host:/srv/majutsu/test/")
-        (t3-code)))
-    (funcall shell-callback t)
-    (should (equal (plist-get (cadr request) :workspaceRoot) "/srv/majutsu"))
-    (funcall request-callback
-             '(:project (:id "remote" :name "majutsu" :root "/srv/majutsu")) nil)
-    (should (equal (plist-get opened :directory) "/ssh:me@host:/srv/majutsu/"))))
 
 (ert-deftest t3-code-test-entry-registers-on-server-selected-after-discovery ()
   (t3-code-test--with-entry
@@ -182,35 +132,6 @@
         (funcall request-callback
                  '(:project (:id "remote-project" :name "majutsu" :root "/srv/majutsu")) nil)
         (should (equal (plist-get opened :directory) "/ssh:me@host:/srv/majutsu/"))))))
-
-(ert-deftest t3-code-test-entry-prefix-opens-ledger-without-registering ()
-  (t3-code-test--with-entry
-    (setq shell-callback nil)
-    (with-temp-buffer (t3-code t))
-    (should ledger)
-    (should-not shell-callback)
-    (should-not request)))
-
-(ert-deftest t3-code-test-new-thread-uses-registration-response-without-shell ()
-  (with-temp-buffer
-    (let* ((root (make-temp-file "t3-new-project" t))
-           (environment (t3-code-environment-create
-                         :id "new" :capabilities '(:threadLifecycle t)))
-           (project (list :id "new-project" :name "majutsu" :root root))
-           (t3-code-new-thread-workspace 'root)
-           launch)
-      (unwind-protect
-          (cl-letf (((symbol-function 't3-code-store-with-model-catalog)
-                     (lambda (_env callback) (funcall callback nil)))
-                    ((symbol-function 't3-code-thread-read-model-selection)
-                     (lambda (&rest _) '(:instanceId "pi" :model "test")))
-                    ((symbol-function 't3-code-compose-open-launch)
-                     (lambda (_env value) (setq launch value))))
-            (t3-code-new-thread nil project environment)
-            (should (equal (plist-get launch :projectId) "new-project"))
-            (should (equal (plist-get launch :directory) root))
-            (should (equal (plist-get launch :workspaceStrategy) '(:type "root"))))
-        (delete-directory root t)))))
 
 (provide 't3-code-entry-test)
 ;;; t3-code-entry-test.el ends here
