@@ -14,6 +14,10 @@ Add this checkout to =load-path= and load the client:
 #+begin_src emacs-lisp
 (add-to-list 'load-path "/path/to/emacs-t3-code")
 (require 't3-code)
+;; Optional: bind the global prefix map (like `project-prefix-map')
+(keymap-global-set "C-c t" t3-code-prefix-map)
+;; Optional: persist sent prompt history across sessions
+;; (add-to-list 'savehist-additional-variables 't3-code-prompt-history)
 #+end_src
 
 Put that fork's =t3= executable in =exec-path=. If running from a source
@@ -32,7 +36,9 @@ t3 auth session issue --label emacs --token-only
 
 Run =M-x t3-code= and paste the token when prompted. After connecting, it
 offers to save the token in =auth-source= for next time.
-Use =M-x t3-code-connect-prompt= to connect to a different server.
+Use =M-x t3-code-connect-prompt= to connect to a different server, or press =R=
+in the ledger (or =M-x t3-code-reconnect-with-token= / =C-u g= after an auth
+failure) to reconnect with a new token and update =auth-source=.
 
 * Using it
 
@@ -103,17 +109,17 @@ Already settled threads can still be opened without closing automatically.
 The ledger hides running threads under a collapsed =Working (N)= section.
 Press =w= to show/hide them, or =TAB=/=RET= on the heading. Finished threads
 return to the main list; approvals stay visible, including parents with agents
-awaiting approval. Failures do not override settled or snoozed state. Set =t3-code-dashboard-collapse-working= to =nil=
-to start with Working expanded.  The shared-remote fleet keeps Working, Settled
-and Snoozed folds per environment: =w=, =s= and =z= fold only the environment at
-point, so one server's folds never change another server's view.
+awaiting approval. Failures do not override settled or snoozed state. Set =t3-code-ledger-collapse-working= to =nil=
+to start with Working expanded.  Working, Settled and Snoozed folds are kept
+per environment: =w=, =s= and =z= fold only the environment at point, so one
+server's folds never change another server's view.
 
 In the ledger, =TAB= or the inline =Agents= button expands delegated sessions;
 they stay folded until you open them. Diff counts describe the workspace's
 changes (the current change for jj), not an individual thread's edits.
 Unavailable counts display =—=.
 
-Both ledgers adapt to the narrowest window displaying them. State, thread title
+The ledger adapts to the narrowest window displaying it. State, thread title
 and agent folds take priority; secondary columns appear as space permits.
 Press =I= to inspect all row metadata, including hidden columns and full titles.
 =C-h m= lists the ledger's keys. Row position and folds survive resizing.

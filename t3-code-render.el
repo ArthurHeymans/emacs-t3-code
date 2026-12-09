@@ -75,6 +75,11 @@ and its latest stretch names what is happening now."
   "Face for collapsed content indicators."
   :group 't3-code)
 
+(defface t3-code-thread-plan-face
+  '((t :inherit font-lock-constant-face :weight bold))
+  "Face for plans and todos."
+  :group 't3-code)
+
 (defvar-local t3-code-thread--payload nil)
 (defvar-local t3-code-thread--environment nil)
 (defvar-local t3-code-thread--visibility nil)
@@ -521,7 +526,9 @@ group names its latest activity."
                   ((null payload)
                    (if (and t3-code-thread--environment
                             (eq (t3-code-environment-state t3-code-thread--environment) 'disconnected))
-                       "Thread unavailable: disconnected. Press g to reconnect.\n"
+                       (if (t3-code-auth-failed-p t3-code-thread--environment)
+                           "Thread unavailable: authentication rejected. Press C-u g to reconnect with a new token.\n"
+                         "Thread unavailable: disconnected. Press C-u g to reconnect.\n")
                      "Loading thread…\n"))
                   ((plist-get payload :error) (concat "Could not load thread\n" (plist-get payload :error) "\n"))
                   (t3-code-thread--stream-error
@@ -791,6 +798,7 @@ Rows are ordered parent before child, so the last match is innermost."
 
 (defun t3-code-thread-toggle-details ()
   "Toggle the tool block, thinking block or turn at point."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let* ((key (t3-code-thread--section-at-point))
          (row (seq-find (lambda (row) (equal key (plist-get row :key))) t3-code-thread--rows))
@@ -802,6 +810,7 @@ Rows are ordered parent before child, so the last match is innermost."
 
 (defun t3-code-thread-inspect ()
   "Reveal the item behind an attention entry at point."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (if-let* ((id (get-text-property (point) 't3-code-attention)))
       (when (t3-code-thread--goto-item id)
@@ -816,6 +825,7 @@ Rows are ordered parent before child, so the last match is innermost."
 
 (defun t3-code-thread-cycle-view ()
   "Switch explicitly between conversation and whole-turn outline views."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (setq t3-code-thread--view (if (eq t3-code-thread--view 'conversation) 'outline 'conversation))
   (dolist (row t3-code-thread--rows)
@@ -828,6 +838,7 @@ Rows are ordered parent before child, so the last match is innermost."
 
 (defun t3-code-thread-next-turn (&optional backward)
   "Move to the next user message, or previous if BACKWARD is non-nil."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (let* ((positions (mapcar #'cdr (t3-code-thread--imenu)))
          (here (line-beginning-position))
@@ -839,6 +850,7 @@ Rows are ordered parent before child, so the last match is innermost."
 
 (defun t3-code-thread-previous-turn ()
   "Move to the previous loaded user message."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (t3-code-thread-next-turn t))
 
@@ -859,6 +871,7 @@ Rows are ordered parent before child, so the last match is innermost."
 
 (defun t3-code-thread-jump-to-latest ()
   "Resume following new output in the selected thread window."
+  (declare (modes t3-code-thread-mode))
   (interactive)
   (goto-char (point-max))
   (when (eq (window-buffer) (current-buffer))
@@ -867,19 +880,17 @@ Rows are ordered parent before child, so the last match is innermost."
   (setq t3-code-thread--unseen 0)
   (force-mode-line-update))
 
-(defun t3-code-thread-copy (begin end &optional raw)
-  "Copy visible text between BEGIN and END; with RAW include folded text."
-  (interactive "r\nP")
-  (kill-new
-   (if raw (buffer-substring-no-properties begin end)
-     (let ((position begin) parts)
-       (while (< position end)
-         (let ((next (next-char-property-change position end)))
-           (unless (invisible-p position)
-             (push (buffer-substring-no-properties position next) parts))
-           (setq position next)))
-       (apply #'concat (nreverse parts)))))
-  (deactivate-mark))
+(defun t3-code-thread--filter-substring (begin end &optional delete)
+  "Return visible text between BEGIN and END for standard Emacs copy commands."
+  (if delete
+      (buffer-substring--filter begin end delete)
+    (let ((position begin) parts)
+      (while (< position end)
+        (let ((next (next-char-property-change position end)))
+          (unless (invisible-p position)
+            (push (buffer-substring-no-properties position next) parts))
+          (setq position next)))
+      (apply #'concat (nreverse parts)))))
 
 (defun t3-code-thread-render-setup ()
   "Initialize section rendering state in the current buffer."
@@ -889,6 +900,7 @@ Rows are ordered parent before child, so the last match is innermost."
         t3-code-thread--fold-overlays nil
         imenu-create-index-function #'t3-code-thread--imenu
         buffer-undo-list t)
+  (setq-local filter-buffer-substring-function #'t3-code-thread--filter-substring)
   (add-to-invisibility-spec 't3-code-fold)
   ;; Markup only carries these symbols when `t3-code-markdown-hide-markup'
   ;; was on at fontification time, so the spec can stay unconditional.
