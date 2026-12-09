@@ -33,9 +33,9 @@
     (unwind-protect
         (progn
           (t3-code-connect environment)
-          (t3-code-shell-ensure environment)
+          (t3-code-store-ensure-shell environment)
           (should (t3-code-test--wait-until
-                   (lambda () (t3-code-environment-shell environment))))
+                   (lambda () (t3-code-store-shell environment))))
           (should (t3-code-capability-p environment :projectRegistration))
           (t3-code-request
            environment "project.create"
@@ -47,10 +47,10 @@
           (should (equal (plist-get (plist-get result :project) :root)
                          "/home/me/src/majutsu"))
           (should (t3-code-test--wait-until
-                   (lambda () (t3-code-shell-find-project environment "majutsu"))))
-          (should (equal (plist-get (t3-code-shell-project-for-directory
-                                    environment "/home/me/src/majutsu/test/"
-                                    "/home/me/src/majutsu/") :id)
+                   (lambda () (t3-code-store-find-project environment "majutsu"))))
+          (should (equal (plist-get (t3-code-store-project-for-directory
+                                     environment "/home/me/src/majutsu/test/"
+                                     "/home/me/src/majutsu/") :id)
                          "majutsu")))
       (t3-code-disconnect environment)
       (when-let* ((buffer (get-buffer (format " *t3:%s:stderr*"
@@ -105,9 +105,7 @@
             (when (eq (plist-get thread :settled) t)
               (should-not (member (plist-get thread :status)
                                   '("running" "waiting-approval")))))
-          (should (= (t3-code-subscription-sequence
-                      (t3-code-subscription-reference-subscription shell-reference))
-                     11))
+          (should (= (t3-code-subscription-sequence shell-reference) 11))
           (setq thread-reference
                 (t3-code-subscribe
                  environment "thread" "thread-doh"
@@ -156,19 +154,13 @@
           ;; The fake sends an event after its snapshot; resume the processed
           ;; event sequence, not whichever pipe chunk arrived first.
           (should (t3-code-test--wait-until
-                   (lambda () (equal (t3-code-subscription-sequence
-                                      (t3-code-subscription-reference-subscription reference))
-                                     11))))
+                   (lambda () (equal (t3-code-subscription-sequence reference) 11))))
           (should (= (t3-code-environment-generation environment) 1))
           (t3-code-restart environment)
           (should (t3-code-test--wait-until
-                   (lambda () (equal (t3-code-subscription-sequence
-                                      (t3-code-subscription-reference-subscription reference))
-                                     13))))
+                   (lambda () (equal (t3-code-subscription-sequence reference) 13))))
           (should (equal (nreverse snapshot-sequences) '(10 12)))
-          (should (= (t3-code-subscription-sequence
-                      (t3-code-subscription-reference-subscription reference))
-                     13))
+          (should (= (t3-code-subscription-sequence reference) 13))
           (should (= (t3-code-environment-generation environment) 2))
           (should (eq (t3-code-environment-state environment) 'ready)))
       (when reference (t3-code-unsubscribe environment reference))
@@ -251,7 +243,6 @@
 (ert-deftest t3-code-test-connect-uses-configured-token-or-asks ()
   (let ((t3-code--environments (make-hash-table :test #'equal))
         (t3-code-token 'ask)
-        (t3-code-token-type 'pairing)
         (prompts 0)
         credentials)
     (cl-letf (((symbol-function 'read-passwd)
@@ -259,15 +250,14 @@
               ((symbol-function 't3-code-restart)
                (lambda (_environment &optional credential)
                  (push credential credentials)))
-              ((symbol-function 't3-code-dashboard) #'ignore))
+              ((symbol-function 't3-code-ledger-open-buffer) #'ignore))
       (t3-code--environment "http://127.0.0.1:3773")
-      (let ((t3-code-token "configured-token")
-            (t3-code-token-type 'bearer))
+      (let ((t3-code-token "configured-token"))
         (t3-code--environment "http://127.0.0.1:3773"))
       (let ((t3-code-token nil))
         (t3-code--environment "http://127.0.0.1:3773"))
       (should (equal (nreverse credentials)
-                     '((pairing . "asked-token")
+                     '((bearer . "asked-token")
                        (bearer . "configured-token") nil)))
       (should (= prompts 1)))))
 
@@ -279,11 +269,12 @@
     (cl-letf (((symbol-function 'process-live-p) (lambda (process) (eq process 'existing)))
               ((symbol-function 'read-passwd)
                (lambda (&rest _) (ert-fail "Should not prompt for live bridge")))
-              ((symbol-function 't3-code-dashboard) #'ignore))
+              ((symbol-function 't3-code-ledger-open-buffer) #'ignore))
       (t3-code--environment "live"))))
 
 (ert-deftest t3-code-test-connect-prompt-scopes-credentials-to-bridge ()
   (let ((t3-code--environments (make-hash-table :test #'equal))
+        (t3-code-token 'ask)
         (process-environment (append '("T3_CLIENT_ACCESS_TOKEN=ambient-access"
                                        "T3_CLIENT_PAIRING_TOKEN=ambient-pairing")
                                      process-environment))
@@ -299,13 +290,13 @@
                              (getenv "T3_CLIENT_ACCESS_TOKEN")
                              (getenv "T3_CLIENT_PAIRING_TOKEN"))
                        observed)))
-              ((symbol-function 't3-code-dashboard) #'ignore))
+              ((symbol-function 't3-code-ledger-open-buffer) #'ignore))
       (t3-code-connect-prompt)
       (t3-code-connect-prompt t))
     (should (equal (nreverse observed)
-                   '(("https://localhost:3773" (pairing . "fresh-secret")
+                   '(("https://localhost:3773" (bearer . "fresh-secret")
                       "ambient-access" "ambient-pairing")
-                     ("https://localhost:3773" (bearer . "fresh-secret")
+                     ("https://localhost:3773" (pairing . "fresh-secret")
                       "ambient-access" "ambient-pairing"))))
     (should (equal (getenv "T3_CLIENT_ACCESS_TOKEN") "ambient-access"))
     (should (equal (getenv "T3_CLIENT_PAIRING_TOKEN") "ambient-pairing"))))
@@ -343,18 +334,23 @@
          (t3-code-token 'auth-source)
          (environment (t3-code-environment-create
                        :id "auth" :endpoint "http://127.0.0.1:3773"))
-         (prompts 0))
+         (prompts 0)
+         deferred)
     (unwind-protect
         (cl-letf (((symbol-function 'read-passwd)
-                   (lambda (&rest _) (cl-incf prompts) "issued-bearer")))
+                   (lambda (&rest _) (cl-incf prompts) "issued-bearer"))
+                  ((symbol-function 'run-at-time)
+                   (lambda (_delay _repeat fn &rest args) (push (cons fn args) deferred))))
           (auth-source-forget-all-cached)
           (should (equal (t3-code--configured-credential environment)
                          '(bearer . "issued-bearer")))
           ;; Nothing is written until the server accepts the token.
           (should (string-empty-p (with-temp-buffer (insert-file-contents netrc)
                                                     (buffer-string))))
-          (setf (t3-code-environment-state environment) 'ready)
+          (setf (t3-code-environment-generation environment) 1
+                (t3-code-environment-state environment) 'ready)
           (t3-code--credential-state-changed environment)
+          (dolist (call (nreverse deferred)) (apply (car call) (cdr call)))
           (let ((saved (with-temp-buffer (insert-file-contents netrc) (buffer-string))))
             (dolist (field '("machine 127.0.0.1" "port 3773" "login t3-code"
                              "password issued-bearer"))
@@ -380,7 +376,8 @@
                   ((symbol-function 'message) #'ignore))
           (auth-source-forget-all-cached)
           (t3-code--configured-credential environment)
-          (setf (t3-code-environment-state environment) 'disconnected
+          (setf (t3-code-environment-generation environment) 1
+                (t3-code-environment-state environment) 'disconnected
                 (t3-code-environment-fatal-error environment)
                 '(:code "authentication-failed"))
           (t3-code--credential-state-changed environment)

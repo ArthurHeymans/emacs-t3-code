@@ -75,6 +75,11 @@ and its latest stretch names what is happening now."
   "Face for collapsed content indicators."
   :group 't3-code)
 
+(defface t3-code-thread-plan-face
+  '((t :inherit font-lock-constant-face :weight bold))
+  "Face for plans and todos."
+  :group 't3-code)
+
 (defvar-local t3-code-thread--payload nil)
 (defvar-local t3-code-thread--environment nil)
 (defvar-local t3-code-thread--visibility nil)
@@ -521,7 +526,9 @@ group names its latest activity."
                   ((null payload)
                    (if (and t3-code-thread--environment
                             (eq (t3-code-environment-state t3-code-thread--environment) 'disconnected))
-                       "Thread unavailable: disconnected. Press g to reconnect.\n"
+                       (if (t3-code-auth-failed-p t3-code-thread--environment)
+                           "Thread unavailable: authentication rejected. Press C-u g to reconnect with a new token.\n"
+                         "Thread unavailable: disconnected. Press C-u g to reconnect.\n")
                      "Loading thread…\n"))
                   ((plist-get payload :error) (concat "Could not load thread\n" (plist-get payload :error) "\n"))
                   (t3-code-thread--stream-error

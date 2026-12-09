@@ -188,8 +188,7 @@
                                     :models ((:slug "openai/gpt-5.4" :name "GPT-5.4")
                                              (:slug "openai-codex/gpt-5.4" :name "GPT-5.4"))))))
             (selection '(:instanceId "pi" :model "openai-codex/gpt-5.4")))
-        (puthash "model.catalog" catalog
-                 (t3-code-environment-cache t3-code-compose--environment))
+        (t3-code-store-set-model-catalog t3-code-compose--environment catalog)
         ;; Exercise actual Transient setup, not just the dispatch wrapper.
         (require 't3-code)
         (unwind-protect
@@ -992,10 +991,7 @@ Requests are collected in `requests' as (OPERATION INPUT), newest first."
           (should (equal (t3-code-thread--resolve-file "notes.txt:2" root) (list file 2 nil)))
           (should-not (t3-code-thread--resolve-file "missing.txt" root))
           (should-not (t3-code-thread--resolve-file "https://example.com" root)))
-      (delete-directory root t)))
-  (should (equal (t3-code-thread--substitute-file "wc -l * | sort" "/tmp/a b")
-                 (concat "wc -l " (shell-quote-argument "/tmp/a b") " | sort")))
-  (should (equal (t3-code-thread--substitute-file "head -n2" "/tmp/x") "head -n2 /tmp/x")))
+      (delete-directory root t))))
 
 (ert-deftest t3-code-test-thread-reports-activity-phase-changes ()
   (let (calls)
@@ -1152,7 +1148,7 @@ Requests are collected in `requests' as (OPERATION INPUT), newest first."
                                                    :endpoint "http://localhost:3773"))
           chat)
       (cl-letf (((symbol-function 't3-code-subscribe) (lambda (&rest _) nil))
-                ((symbol-function 't3-code-shell-mark-visited) #'ignore))
+                ((symbol-function 't3-code-store-mark-visited) #'ignore))
         (unwind-protect
             (progn
               (setq chat (t3-code-thread-open environment
@@ -1180,7 +1176,7 @@ Requests are collected in `requests' as (OPERATION INPUT), newest first."
           (t3-code-input-window-display 'always)
           buffers)
       (cl-letf (((symbol-function 't3-code-subscribe) (lambda (&rest _) nil))
-                ((symbol-function 't3-code-shell-mark-visited) #'ignore))
+                ((symbol-function 't3-code-store-mark-visited) #'ignore))
         (unwind-protect
             (progn
               (push (t3-code-thread-open environment '(:id "one")) buffers)

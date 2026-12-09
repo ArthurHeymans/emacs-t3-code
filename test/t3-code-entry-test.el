@@ -26,19 +26,20 @@
 
 (ert-deftest t3-code-test-project-boundary-keeps-registered-worktrees ()
   (let ((environment (t3-code-environment-create :id "entry")))
-    (setf (t3-code-environment-shell environment)
-          '(:projects ((:id "home" :root "/home/me" :threads nil)
-                       (:id "app" :root "/home/me/src/app"
-                        :threads ((:id "wt" :path "/home/me/worktrees/app"))))))
-    (should-not (t3-code-shell-project-for-directory
+    (t3-code-store-set-shell
+     environment
+     '(:projects ((:id "home" :root "/home/me" :threads nil)
+                  (:id "app" :root "/home/me/src/app"
+                   :threads ((:id "wt" :path "/home/me/worktrees/app"))))))
+    (should-not (t3-code-store-project-for-directory
                  environment "/home/me/src/majutsu/test/" "/home/me/src/majutsu/"))
-    (should (equal (plist-get (t3-code-shell-project-for-directory
-                              environment "/home/me/worktrees/app/src/"
-                              "/home/me/worktrees/app/") :id)
+    (should (equal (plist-get (t3-code-store-project-for-directory
+                               environment "/home/me/worktrees/app/src/"
+                               "/home/me/worktrees/app/") :id)
                    "app"))
-    (should (equal (plist-get (t3-code-shell-project-for-directory
-                              environment "/home/me/src/app/lib/"
-                              "/home/me/src/app/") :id)
+    (should (equal (plist-get (t3-code-store-project-for-directory
+                               environment "/home/me/src/app/lib/"
+                               "/home/me/src/app/") :id)
                    "app"))))
 
 ;; Keep the shell real; only replace connection/UI boundaries.  Delaying the
@@ -49,20 +50,21 @@
                        :id "entry" :state 'ready
                        :capabilities '(:projectRegistration t :threadLifecycle t)))
          shell-callback request-callback request prompt opened ledger)
-     (setf (t3-code-environment-shell environment)
-           (copy-tree '(:projects ((:id "home" :name "Home" :root "/home/me"
-                                   :threads ((:id "home-thread" :path "/home/me")))))))
+     (t3-code-store-set-shell
+      environment
+      (copy-tree '(:projects ((:id "home" :name "Home" :root "/home/me"
+                               :threads ((:id "home-thread" :path "/home/me")))))))
      (cl-letf (((symbol-function 't3-code--environment) (lambda (&rest _) environment))
                ((symbol-function 't3-code--project-root)
                 (lambda (_) "/home/me/src/majutsu/"))
-               ((symbol-function 't3-code--when-shell)
+               ((symbol-function 't3-code-store-when-shell)
                 (lambda (_env callback &rest _) (setq shell-callback callback)))
                ((symbol-function 'y-or-n-p)
                 (lambda (question) (setq prompt question) t))
                ((symbol-function 't3-code-request)
                 (lambda (_env operation input callback)
                   (setq request (list operation input) request-callback callback)))
-               ((symbol-function 't3-code-fleet) (lambda (_env) (setq ledger t)))
+               ((symbol-function 't3-code-ledger-open-buffer) (lambda (_env) (setq ledger t)))
                ((symbol-function 't3-code-thread-open)
                 (lambda (_env thread) (setq opened thread)))
                ((symbol-function 't3-code-new-thread)
@@ -125,7 +127,7 @@
   (t3-code-test--with-entry
     (push '(:id "majutsu" :name "majutsu" :root "/home/me/src/majutsu"
             :threads ((:id "majutsu-thread" :path "/home/me/src/majutsu")))
-          (plist-get (t3-code-environment-shell environment) :projects))
+          (plist-get (t3-code-store-shell environment) :projects))
     (funcall shell-callback t)
     (should (equal (plist-get opened :id) "majutsu-thread"))
     (should-not request)
@@ -152,13 +154,14 @@
     (let ((remote (t3-code-environment-create
                    :id "remote" :endpoint "http://host:3773" :parent environment
                    :remote-prefix "/ssh:me@host:"
-                   :state 'ready :shell '(:projects nil)
+                   :state 'ready
                    :capabilities '(:projectRegistration t :threadLifecycle t)))
           directory-callback)
+      (t3-code-store-set-shell remote '(:projects nil))
       (cl-letf (((symbol-function 't3-code--project-root)
                  (lambda (_) "/ssh:me@host:/srv/majutsu/"))
-                ((symbol-function 't3-code--when-directory)
-                 (lambda (env directory callback)
+                ((symbol-function 't3-code-store-when-directory)
+                 (lambda (env directory callback &rest _)
                    (should (eq env environment))
                    (should (equal directory "/ssh:me@host:/srv/majutsu/test/"))
                    (setq directory-callback callback)))
@@ -197,9 +200,9 @@
            (t3-code-new-thread-workspace 'root)
            launch)
       (unwind-protect
-          (cl-letf (((symbol-function 't3-code-thread--with-catalog)
+          (cl-letf (((symbol-function 't3-code-store-with-model-catalog)
                      (lambda (_env callback) (funcall callback nil)))
-                    ((symbol-function 't3-code-thread--read-model-selection)
+                    ((symbol-function 't3-code-thread-read-model-selection)
                      (lambda (&rest _) '(:instanceId "pi" :model "test")))
                     ((symbol-function 't3-code-compose-open-launch)
                      (lambda (_env value) (setq launch value))))

@@ -55,9 +55,8 @@
          (seen nil)
          (subscription
           (t3-code-subscription-create
-           :id "shell:null" :kind "shell" :sequence 10)))
-    (puthash "listener" (lambda (message) (push message seen))
-             (t3-code-subscription-callbacks subscription))
+           :id "shell:null" :kind "shell" :sequence 10
+           :callback (lambda (message) (push message seen)))))
     (puthash "shell:null" subscription
              (t3-code-environment-subscriptions environment))
     (t3-code--handle-subscription-message
@@ -78,9 +77,8 @@
          (seen nil)
          (subscription
           (t3-code-subscription-create
-           :id "shell:null" :kind "shell" :sequence 10)))
-    (puthash "listener" (lambda (message) (push (plist-get message :kind) seen))
-             (t3-code-subscription-callbacks subscription))
+           :id "shell:null" :kind "shell" :sequence 10
+           :callback (lambda (message) (push (plist-get message :kind) seen)))))
     (puthash "shell:null" subscription
              (t3-code-environment-subscriptions environment))
     (t3-code--handle-subscription-message
@@ -114,18 +112,15 @@
 (ert-deftest t3-code-test-refresh-resnapshots-without-reconnecting ()
   (let* ((environment (t3-code-environment-create
                        :id "local" :generation 1 :state 'ready))
+         sent received
          (subscription (t3-code-subscription-create
-                        :id "shell:null" :kind "shell" :sequence 41))
-         (reference (t3-code-subscription-reference-create
-                     :subscription subscription :token "listener"))
-         sent received)
+                        :id "shell:null" :kind "shell" :sequence 41
+                        :callback (lambda (message) (push (plist-get message :sequence) received)))))
     (puthash "shell:null" subscription
              (t3-code-environment-subscriptions environment))
-    (puthash "listener" (lambda (message) (push (plist-get message :sequence) received))
-             (t3-code-subscription-callbacks subscription))
     (cl-letf (((symbol-function 't3-code--send-now)
                (lambda (_environment record) (push record sent))))
-      (t3-code-refresh-subscription environment reference)
+      (t3-code-refresh-subscription environment subscription)
       (should (equal (mapcar (lambda (record) (plist-get record :kind))
                              (nreverse sent)) '("unsubscribe" "subscribe")))
       (should-not (plist-member (car sent) :resumeSequence))
@@ -144,23 +139,15 @@
     (should (= (t3-code-subscription-sequence subscription) 2))
     (should (eq (t3-code-environment-state environment) 'ready))))
 
-(ert-deftest t3-code-test-reference-counted-subscriptions ()
+(ert-deftest t3-code-test-single-owner-subscriptions ()
   (let* ((environment (t3-code-environment-create :id "local" :state 'connecting))
          (first (t3-code-subscribe environment "shell" nil #'ignore))
-         (second (t3-code-subscribe environment "shell" nil #'ignore))
-         (subscription (t3-code-subscription-reference-subscription first)))
-    (should (eq subscription
-                (t3-code-subscription-reference-subscription second)))
-    (should (= (hash-table-count
-                (t3-code-subscription-callbacks subscription)) 2))
+         (same (t3-code-subscribe environment "shell" nil #'ignore)))
+    (should (eq first same))
+    (should-error (t3-code-subscribe environment "shell" nil #'list))
+    (should (= (hash-table-count (t3-code-environment-subscriptions environment)) 1))
     (t3-code-unsubscribe environment first)
-    (should (= (hash-table-count
-                (t3-code-subscription-callbacks subscription)) 1))
-    (should (= (hash-table-count
-                (t3-code-environment-subscriptions environment)) 1))
-    (t3-code-unsubscribe environment second)
-    (should (= (hash-table-count
-                (t3-code-environment-subscriptions environment)) 0))))
+    (should (= (hash-table-count (t3-code-environment-subscriptions environment)) 0))))
 
 (ert-deftest t3-code-test-stale-process-output-cannot-replace-state ()
   (let* ((environment (t3-code-environment-create
@@ -208,8 +195,6 @@
                        :id "local" :generation 1 :state 'ready :process 'bridge))
          (subscription (t3-code-subscription-create
                         :id "shell:null" :kind "shell" :sequence 41))
-         (reference (t3-code-subscription-reference-create
-                     :subscription subscription :token "listener"))
          sent timers)
     (puthash "shell:null" subscription (t3-code-environment-subscriptions environment))
     (cl-letf (((symbol-function 't3-code--send-now)
@@ -217,7 +202,7 @@
               ((symbol-function 'run-at-time)
                (lambda (_time _repeat function) (push function timers)))
               ((symbol-function 'process-live-p) (lambda (process) (eq process 'bridge))))
-      (t3-code-refresh-subscription environment reference)
+      (t3-code-refresh-subscription environment subscription)
       (should (equal sent '("subscribe" "unsubscribe")))
       ;; The bridge lost the snapshot: the watchdog asks again.
       (funcall (pop timers))
@@ -233,6 +218,96 @@
       (funcall (pop timers))
       (should (equal (length sent) 4))
       (should-not timers))))
+
+(ert-deftest t3-code-test-reconnect-after-auth-failure-prompts-and-updates-netrc ()
+  (let* ((netrc (make-temp-file
+                 "t3-authinfo" nil nil
+                 (concat "machine 127.0.0.1 login t3-code port 3773 password stale-token\n"
+                         "machine 127.0.0.1.lab login t3-code port 3773 password keep-other-host\n"
+                         "machine 127.0.0.1 login t3-code-old port 3773 password keep-other-user\n")))
+         (auth-sources (list netrc))
+         (t3-code--pending-credential-saves (make-hash-table :test #'equal))
+         (t3-code-token 'auth-source)
+         (environment (t3-code-environment-create
+                       :id "auth-recover" :endpoint "http://127.0.0.1:3773"
+                       :generation 1 :state 'disconnected
+                       :fatal-error '(:code "authentication-failed" :message "bad token")))
+         restarted deferred)
+    (unwind-protect
+        (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) "fresh-bearer"))
+                  ((symbol-function 't3-code-restart)
+                   (lambda (env cred)
+                     (setf (t3-code-environment-generation env)
+                           (1+ (t3-code-environment-generation env)))
+                     (setq restarted (list env cred))))
+                  ((symbol-function 'run-at-time)
+                   (lambda (_delay _repeat fn &rest args) (push (cons fn args) deferred)))
+                  ((symbol-function 'message) #'ignore))
+          (t3-code-reconnect environment)
+          (should (equal restarted (list environment '(bearer . "fresh-bearer"))))
+          (t3-code--set-state environment 'ready)
+          (dolist (call (nreverse deferred)) (apply (car call) (cdr call)))
+          (let ((saved (with-temp-buffer (insert-file-contents netrc) (buffer-string))))
+            (should (string-match-p "login t3-code port 3773 password fresh-bearer" saved))
+            (should-not (string-match-p "stale-token" saved))
+            (should (string-match-p "keep-other-host" saved))
+            (should (string-match-p "keep-other-user" saved))))
+      (auth-source-forget-all-cached)
+      (delete-file netrc))))
+
+(ert-deftest t3-code-test-reconnect-live-bridge-keeps-pending-save-across-sentinel ()
+  (let* ((netrc (make-temp-file "t3-authinfo" nil nil
+                                "machine 127.0.0.1\n  login t3-code\n  port 3773\n  password \"old pass\"\n"))
+         (auth-sources (list netrc))
+         (t3-code--pending-credential-saves (make-hash-table :test #'equal))
+         (t3-code-token 'auth-source)
+         (old-proc (make-pipe-process :name "t3-old-live" :noquery t))
+         (environment (t3-code-environment-create
+                       :id "live-recover" :endpoint "http://127.0.0.1:3773"
+                       :process old-proc :generation 1 :state 'ready))
+         deferred)
+    (process-put old-proc 't3-code-environment environment)
+    (set-process-sentinel old-proc #'t3-code--process-sentinel)
+    (unwind-protect
+        (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) "new pass"))
+                  ((symbol-function 't3-code-connect)
+                   (lambda (env _cred)
+                     (setf (t3-code-environment-generation env)
+                           (1+ (t3-code-environment-generation env))
+                           (t3-code-environment-state env) 'connecting)
+                     env))
+                  ((symbol-function 'run-at-time)
+                   (lambda (_delay _repeat fn &rest args) (push (cons fn args) deferred)))
+                  ((symbol-function 'message) #'ignore))
+          ;; Real `t3-code-restart' calls `delete-process' on the live bridge.
+          (t3-code-reconnect environment t)
+          (should (gethash "live-recover" t3-code--pending-credential-saves))
+          (t3-code--set-state environment 'ready)
+          (dolist (call (nreverse deferred)) (apply (car call) (cdr call)))
+          (let ((saved (with-temp-buffer (insert-file-contents netrc) (buffer-string))))
+            (should (string-match-p "password \"new pass\"" saved))
+            (should-not (string-match-p "old pass" saved))))
+      (when (process-live-p old-proc) (delete-process old-proc))
+      (auth-source-forget-all-cached)
+      (delete-file netrc))))
+
+(ert-deftest t3-code-test-reconnect-child-handles-dead-and-ready-parent ()
+  (let* ((parent (t3-code-environment-create
+                  :id "root" :endpoint "http://127.0.0.1:3773" :state 'disconnected))
+         (child (t3-code-environment-create
+                 :id "root::remote" :endpoint "https://devbox:3773"
+                 :parent parent :state 'disconnected))
+         (t3-code-token nil)
+         restarted)
+    (cl-letf (((symbol-function 't3-code-restart)
+               (lambda (env &optional _cred) (push env restarted))))
+      (t3-code-reconnect child)
+      (should (equal restarted (list parent))))
+    ;; When parent is ready, prompting for a token on a child explains why it cannot.
+    (setf (t3-code-environment-state parent) 'ready
+          (t3-code-environment-process parent) 'bridge)
+    (cl-letf (((symbol-function 'process-live-p) (lambda (p) (eq p 'bridge))))
+      (should-error (t3-code-reconnect child t) :type 'user-error))))
 
 (ert-deftest t3-code-test-core-maps-server-paths-to-emacs-files ()
   (let ((local (t3-code-environment-create :endpoint "http://127.0.0.1:3773"))
